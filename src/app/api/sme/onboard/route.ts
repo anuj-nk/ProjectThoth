@@ -11,7 +11,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { smeApi } from '@/lib/supabase'
 import { extractProfile } from '@/lib/claude'
-import { getDomainValues, normalizeDomainFromDb, normalizeTopicsFromDb } from '@/lib/taxonomy-db'
+import {
+  getDomainValues,
+  getActiveDomainsFromDb,
+  normalizeDomainFromDb,
+  normalizeTopicsFromDb,
+} from '@/lib/taxonomy-db'
 import type { CreateSMEProfile } from '@/types'
 
 export async function POST(req: NextRequest) {
@@ -26,8 +31,11 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'raw_input required' }, { status: 400 })
       }
 
-      const domains = await getDomainValues()
-      const draft = await extractProfile(raw_input, domains)
+      // Pass STRUCTURED domain entries (with parent_value) so the LLM sees
+      // the department → practice-area hierarchy and prefers the most
+      // specific practice area instead of defaulting to the parent department.
+      const domainEntries = await getActiveDomainsFromDb()
+      const draft = await extractProfile(raw_input, domainEntries)
       const canonicalDomain = await normalizeDomainFromDb(draft.domain) ?? 'other'
 
       // Normalize extracted topics against controlled vocabulary

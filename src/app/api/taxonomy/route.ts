@@ -1,15 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getActiveDomainsFromDb, getTopicsByDomainFromDb } from '@/lib/taxonomy-db'
+import {
+  getActiveDomainsFromDb,
+  getTopicsByDomainFromDb,
+  getSiblingTopicsFromDb,
+} from '@/lib/taxonomy-db'
 
 export async function GET(req: NextRequest) {
   try {
     const domain = req.nextUrl.searchParams.get('domain') || undefined
-    const [domains, topics] = await Promise.all([
+    const [domains, topics, siblingTopics] = await Promise.all([
       getActiveDomainsFromDb(),
       getTopicsByDomainFromDb(domain, true),
+      getSiblingTopicsFromDb(domain, true),
     ])
 
-    return NextResponse.json({ domains, topics })
+    return NextResponse.json({ domains, topics, siblingTopics })
   } catch (error: any) {
     return NextResponse.json(
       { error: error.message || 'Failed to load taxonomy' },
