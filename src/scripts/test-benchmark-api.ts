@@ -62,8 +62,8 @@ async function run() {
   {
     const { status, data } = await req('POST', '/smes', {
       name: 'Test SME',
-      specialization: 'career_services',
-      sub_areas: ['internship_eligibility', 'cpt_timeline'],
+      specialization: 'legal_privacy',
+      sub_areas: ['article_36_consent', 'privacy_impact_assessment'],
       contact_email: `smoke-test-${Date.now()}@example.com`,
     })
     if (status === 201 && data?.sme_id) {
@@ -97,7 +97,7 @@ async function run() {
   let interview_id = ''
   {
     const { status, data } = await req('POST', `/smes/${sme_id}/interviews`, {
-      topic: 'CPT Eligibility',
+      topic: 'Customer Data Consent',
     })
     if (status === 201 && data?.interview_id) {
       interview_id = data.interview_id
@@ -121,9 +121,9 @@ async function run() {
 
   // ─── POST TURNS (×3) ─────────────────────────────────────────────────────
   const smeResponses = [
-    'CPT is available after one full academic year for F-1 students.',
-    'Students must have a job offer letter and DSO approval before starting.',
-    'Part-time CPT (under 20 hours) does not affect OPT eligibility.',
+    'Customer consent is required before using personal data for a new purpose.',
+    'Teams should document the purpose, retention period, and legal basis before launch.',
+    'Privacy impact assessments should be reviewed before cross-zone data sharing begins.',
   ]
 
   for (let i = 0; i < smeResponses.length; i++) {
@@ -150,7 +150,7 @@ async function run() {
     const { status, data } = await req('POST', `/smes/${sme_id}/knowledge/synthesize`, {
       interview_ids: [interview_id],
       material_ids: [],
-      topic: 'CPT Eligibility',
+      topic: 'Customer Data Consent',
     })
     if (status === 201 && data?.entry_id) {
       entry_id = data.entry_id
@@ -205,7 +205,7 @@ async function run() {
   {
     const session_id = `smoke-${Date.now()}`
     const { status, data } = await req('POST', '/query', {
-      question: 'How long do I need to study before I can apply for CPT?',
+      question: 'When do we need customer data consent?',
       session_id,
     })
     if (status === 200 && data?.response_type && data?.usage) {
