@@ -25,10 +25,10 @@ Operational scripts (in `scripts/`):
 - **`auto-onboard.ts`** — end-to-end SME onboarding flow driven by an in-character LLM. `npm run auto-onboard A | B | C | D | ALL`.
 - **`approve-drafts.ts`** — cleanup helper that bulk-approves draft KB entries for a given `sme_id`.
 - **`backfill-topic-gaps.ts`** — retroactive version of the synthesis fallback; fills declared-topic gaps for existing SMEs.
-- **`collect-traces.ts`** — captures `/api/v1/query` traces against `scenarios.json` for offline eval / open-coding.
-- **`profiles.json`** — four MEZ Trade Compliance personas (Ostroff / Hanada / Patel / Wei).
+- **`collect-traces.ts`** — captures `/api/v1/query` traces against a local scenario fixture (`scripts/scenarios.json`) for offline open-coding. Does **not** drive the benchmark — the evaluator hits `/api/v1/*` directly with its own scenarios.
+- **`profiles.json`** — four MEZ Trade Compliance personas (Ostroff / Hanada / Patel / Wei) used by `auto-onboard.ts` to populate the demo KB.
 
-Local eval against `scripts/scenarios.json` (30 single-turn + 7 multi-turn) currently scores **~95%** on category-correctness, up from the v7 `46.20` baseline. The remaining ceiling is driven by KB content gaps (Article 36 / 37 / 41 had no substantive Wei content; backfilled with routing-only entries that correctly point users at Wei).
+> Everything in `scripts/` is offline tooling. The official benchmark evaluator authenticates with `BENCHMARK_API_KEY` and calls the `/api/v1/*` surface directly — it does not read these JSON files. `traces/` is git-ignored so locally captured runs never make it into the repo.
 
 ---
 
