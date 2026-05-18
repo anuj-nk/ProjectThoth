@@ -11,7 +11,8 @@
     "judge:multi": "tsx scripts/local-judge.ts --only=multi-turn",
     "judge:routing": "tsx scripts/local-judge.ts --only=routing",
     "collect-traces": "tsx scripts/collect-traces.ts",
-    "collect-traces:multi": "tsx scripts/collect-traces.ts --only=multi_turn"
+    "collect-traces:multi": "tsx scripts/collect-traces.ts --only=multi_turn",
+    "auto-onboard": "tsx scripts/auto-onboard.ts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.10.2",
