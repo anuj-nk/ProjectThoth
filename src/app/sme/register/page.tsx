@@ -57,6 +57,7 @@ export default function SMERegisterPage() {
   const [unmatchedTopics, setUnmatchedTopics] = useState<string[]>([])
   const [domains, setDomains] = useState<DomainEntry[]>([])
   const [domainTopics, setDomainTopics] = useState<TopicEntry[]>([])
+  const [siblingTopics, setSiblingTopics] = useState<TopicEntry[]>([])
   const [topicById, setTopicById] = useState<Record<string, TopicEntry>>({})
   const [taxonomyLoading, setTaxonomyLoading] = useState(false)
   const [taxonomyError, setTaxonomyError] = useState('')
@@ -118,15 +119,19 @@ export default function SMERegisterPage() {
         if (data.error) throw new Error(data.error)
         const rawDomains: DomainEntry[] = Array.isArray(data.domains) ? data.domains : []
         const nextTopics: TopicEntry[] = Array.isArray(data.topics) ? data.topics : []
+        const nextSiblingTopics: TopicEntry[] = Array.isArray(data.siblingTopics) ? data.siblingTopics : []
 
         // After migration 006, the DB is the single source of truth for the
         // T-Mobile org taxonomy. No hardcoded supplements / filters needed.
         setTaxonomyError('')
         if (rawDomains.length > 0) setDomains(rawDomains)
         setDomainTopics(nextTopics)
+        setSiblingTopics(nextSiblingTopics)
         setTopicById(prev => ({
           ...prev,
-          ...Object.fromEntries(nextTopics.map(topic => [topic.id, topic])),
+          ...Object.fromEntries(
+            [...nextTopics, ...nextSiblingTopics].map(topic => [topic.id, topic])
+          ),
         }))
       })
       .catch((error) => {
@@ -238,6 +243,48 @@ export default function SMERegisterPage() {
       if (data.status === 'completed') setInterviewDone(true)
     } finally {
       setChatLoading(false)
+    }
+  }
+
+  // P11: explicit skip via button (sends action: 'skip_now' or 'skip_forever')
+  const skipCurrent = async (forever: boolean) => {
+    if (chatLoading || !interviewId) return
+    const tag = forever ? '[SKIP FOREVER]' : '[SKIP FOR NOW]'
+    setMessages(prev => [...prev, { role: 'sme', content: tag, timestamp: new Date().toISOString() }])
+    setChatInput('')
+    setChatLoading(true)
+    try {
+      const res = await fetch('/api/sme/interview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: forever ? 'skip_forever' : 'skip_now',
+          interview_id: interviewId,
+        }),
+      })
+      const data = await res.json()
+      setMessages(prev => [...prev, { role: 'assistant', content: data.message, timestamp: new Date().toISOString() }])
+      if (data.status === 'completed') setInterviewDone(true)
+    } finally {
+      setChatLoading(false)
+    }
+  }
+
+  // P11: save interview and exit (state persists, can resume later)
+  const saveAndExit = async () => {
+    if (!interviewId) return
+    try {
+      await fetch('/api/sme/interview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'save_exit', interview_id: interviewId }),
+      })
+    } finally {
+      // Drop interview_id in localStorage so login can offer resume
+      try {
+        if (draft.email) localStorage.setItem(`thoth_pending_interview_${draft.email}`, interviewId)
+      } catch { /* SSR safety */ }
+      router.push('/sme/login?saved=1')
     }
   }
 
@@ -708,15 +755,41 @@ export default function SMERegisterPage() {
               {taxonomyError && <div style={{ ...errorStyle, marginBottom: 10 }}>{taxonomyError}</div>}
               <div style={chipAreaStyle}>
                 {taxonomyLoading && <span style={{ color: 'var(--text-3)', fontSize: 14, margin: '3px 4px' }}>Loading topics...</span>}
-                {!taxonomyLoading && domainTopics.map(t => (
-                  <span
-                    key={t.id}
-                    onClick={() => toggleTopic(t.id)}
-                    style={draft.topics.includes(t.id) ? chipPrimaryStyle : chipStyle}
-                  >
-                    {draft.topics.includes(t.id) ? '★' : '☆'} {t.display}
-                  </span>
-                ))}
+                {!taxonomyLoading && domainTopics.map(t => {
+                  const selected = draft.topics.includes(t.id)
+                  return (
+                    <span
+                      key={t.id}
+                      style={selected ? chipPrimaryStyle : chipStyle}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleTopic(t.id)}
+                        title={selected ? 'Click to unset primary' : 'Click to set primary'}
+                        style={{
+                          background: 'none', border: 'none',
+                          color: 'inherit', cursor: 'pointer',
+                          fontSize: 13, padding: 0, marginRight: 4, lineHeight: 1,
+                        }}
+                      >
+                        {selected ? '★' : '☆'}
+                      </button>
+                      {t.display}
+                      {selected && (
+                        <button
+                          type="button"
+                          onClick={() => toggleTopic(t.id)}
+                          title="Remove from my topics"
+                          style={{
+                            marginLeft: 4, background: 'none', border: 'none',
+                            color: 'inherit', cursor: 'pointer',
+                            fontSize: 13, padding: 0, lineHeight: 1, opacity: 0.85,
+                          }}
+                        >×</button>
+                      )}
+                    </span>
+                  )
+                })}
                 {customTopics.map(label => (
                   <span key={label} style={{ ...chipPrimaryStyle, background: 'var(--tm-magenta)' }}>
                     ★ {label}
@@ -794,25 +867,57 @@ export default function SMERegisterPage() {
             <h1 style={h1Style}>A few more questions</h1>
             <p style={subtitleStyle}>This helps Thoth route people to you — and only to you — when it's actually your area.</p>
 
-            <h2 style={{ ...h2Style, marginTop: 12 }}>Which topics are NOT your responsibility?</h2>
-            <p style={{ fontSize: 15, color: 'var(--text-2)', marginBottom: 12 }}>Check anything outside your scope. Leave things you DO own unchecked.</p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 16 }}>
-              {domainTopics.map(t => {
-                const checked = draft.exclusions.includes(t.id)
+            <h2 style={{ ...h2Style, marginTop: 12 }}>Which adjacent topics are NOT yours?</h2>
+            <p style={{ fontSize: 15, color: 'var(--text-2)', marginBottom: 12 }}>
+              These are topics from other practice areas in your department that someone might mistakenly send to you. Check anything you want routed to a teammate instead.
+            </p>
+            {(() => {
+              // Group sibling topics by their practice area (topic.domain), look up label from domains list
+              const groupedSiblings = siblingTopics.reduce<Record<string, TopicEntry[]>>((acc, t) => {
+                const key = t.domain
+                ;(acc[key] = acc[key] || []).push(t)
+                return acc
+              }, {})
+              const groupKeys = Object.keys(groupedSiblings).sort((a, b) => {
+                const la = domains.find(d => d.value === a)?.label || a
+                const lb = domains.find(d => d.value === b)?.label || b
+                return la.localeCompare(lb)
+              })
+              if (siblingTopics.length === 0) {
                 return (
-                  <label key={t.id} style={{
-                    padding: '8px 12px', background: checked ? 'var(--danger-bg)' : 'white',
-                    border: `1px solid ${checked ? '#F7C1C1' : 'var(--border)'}`, borderRadius: 6,
-                    fontSize: 15, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8
-                  }}>
-                    <input type="checkbox" checked={checked} onChange={() => toggleExclusion(t.id)} style={{ width: 'auto' }} />
-                    <span>{t.display}</span>
-                  </label>
+                  <div style={{ marginBottom: 16, padding: '12px 14px', background: 'var(--beige)', borderRadius: 6, fontSize: 14, color: 'var(--text-2)' }}>
+                    No adjacent practice areas with topics in your department yet. Skip this and continue.
+                  </div>
                 )
-              })}
-            </div>
+              }
+              return groupKeys.map(groupKey => {
+                const groupLabel = domains.find(d => d.value === groupKey)?.label || groupKey
+                return (
+                  <div key={groupKey} style={{ marginBottom: 14 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-3)', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>
+                      {groupLabel}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      {groupedSiblings[groupKey].map(t => {
+                        const checked = draft.exclusions.includes(t.id)
+                        return (
+                          <label key={t.id} style={{
+                            padding: '8px 12px', background: checked ? 'var(--danger-bg)' : 'white',
+                            border: `1px solid ${checked ? '#F7C1C1' : 'var(--border)'}`, borderRadius: 6,
+                            fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8
+                          }}>
+                            <input type="checkbox" checked={checked} onChange={() => toggleExclusion(t.id)} style={{ width: 'auto' }} />
+                            <span>{t.display}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })
+            })()}
             <div style={{ marginBottom: 24, padding: '10px 14px', background: 'var(--beige)', borderRadius: 6, fontSize: 14, color: 'var(--text-2)', borderLeft: '3px solid var(--wine)' }}>
-              <strong>Note:</strong> If you partly own a topic, leave it unchecked. The interview will clarify exact boundaries.
+              <strong>Note:</strong> These are topics from OTHER teams in your department. Leave unchecked if you're happy to receive overflow questions; check to redirect to the proper owner.
             </div>
 
             <h2 style={{ ...h2Style, marginTop: 4 }}>When Thoth can't answer, how should it reach you?</h2>
@@ -992,6 +1097,13 @@ export default function SMERegisterPage() {
                 )}
               </div>
 
+              {/* P11: hint for typed-command equivalence */}
+              {!interviewDone && (
+                <div style={{ marginTop: 6, fontSize: 12, color: 'var(--text-3)' }}>
+                  Tip: type <code style={{ background: 'var(--beige)', padding: '1px 5px', borderRadius: 3 }}>skip forever</code> to permanently drop a question. The button does the same for "skip for now".
+                </div>
+              )}
+
               <BtnRow>
                 {interviewDone ? (
                   <>
@@ -1000,7 +1112,8 @@ export default function SMERegisterPage() {
                   </>
                 ) : (
                   <>
-                    <button onClick={handleSynthesize} style={{ ...btnTertiary, fontSize: 12 }}>End interview early</button>
+                    <button onClick={() => skipCurrent(false)} disabled={chatLoading} title="Skip this question, revisit before wrap-up" style={{ ...btnTertiary, fontSize: 12 }}>Skip for now</button>
+                    <button onClick={saveAndExit} disabled={chatLoading} title="Save state, finish later" style={{ ...btnTertiary, fontSize: 12 }}>Save &amp; exit</button>
                     <button onClick={sendMessage} disabled={chatLoading || voiceState === 'transcribing' || !chatInput.trim()} style={{ ...(!chatLoading && voiceState !== 'transcribing' && chatInput.trim() ? btnPrimary : btnDisabled), marginLeft: 'auto' }}>Send</button>
                   </>
                 )}

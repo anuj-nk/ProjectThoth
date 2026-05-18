@@ -45,9 +45,11 @@ const GROQ_MODELS = [
   'mixtral-8x7b-32768',
 ]
 
-// Set for demo day: 'anthropic/claude-sonnet-4-5' or 'google/gemini-flash-1.5'
-// null = use free fallbacks
-const PRODUCTION_MODEL: string | null = null
+// Set THOTH_PRODUCTION_MODEL in .env.local to pin a single paid model and
+// skip the free-model retry chain (which gets rate-limited at peak times).
+// Examples: 'openai/gpt-4o-mini', 'anthropic/claude-sonnet-4-5', 'google/gemini-flash-1.5'
+// null (env unset) = fall back to free-model chain (rate-limit prone)
+const PRODUCTION_MODEL: string | null = process.env.THOTH_PRODUCTION_MODEL || null
 
 // ============================================
 // TYPES (matching actual DB schema)
@@ -288,18 +290,58 @@ Rules:
 - topics should be specific (e.g. "equipment access process" not just "operations")
 - exclusions are topics this person explicitly does NOT own`
 
-function buildProfileExtractionPrompt(domainValues?: string[]): string {
-  if (!domainValues?.length) return PROFILE_EXTRACTION_SYSTEM_PROMPT
+type DomainOption = { value: string; label: string; parent_value?: string | null }
 
-  const domains = domainValues.join(' | ')
+function buildProfileExtractionPrompt(domains?: DomainOption[] | string[]): string {
+  if (!domains?.length) return PROFILE_EXTRACTION_SYSTEM_PROMPT
+
+  // Back-compat: accept legacy string[] form, fall back to a flat list.
+  if (typeof domains[0] === 'string') {
+    const flat = (domains as string[]).join(' | ')
+    return PROFILE_EXTRACTION_SYSTEM_PROMPT
+      .replace(
+        '"domain": "one of: academics | career_services | facilities | prototyping_lab | admissions | it_purchasing | student_wellbeing | other"',
+        `"domain": "one of: ${flat}"`,
+      )
+      .replace('- Use exact domain values listed above', `- Use exact domain values listed above: ${flat}`)
+  }
+
+  // Structured form: build a hierarchical view so the LLM understands which
+  // values are departments (Layer 1) and which are practice areas (Layer 2).
+  const list = domains as DomainOption[]
+  const departments = list.filter(d => !d.parent_value)
+  const childrenByDept: Record<string, DomainOption[]> = {}
+  for (const d of list) {
+    if (d.parent_value) {
+      (childrenByDept[d.parent_value] = childrenByDept[d.parent_value] || []).push(d)
+    }
+  }
+
+  const hierarchy = departments.map(dept => {
+    const kids = childrenByDept[dept.value] || []
+    if (kids.length === 0) return `  ${dept.value}: ${dept.label} (whole department, no sub-areas)`
+    const childLines = kids.map(k => `      - ${k.value}: ${k.label}`).join('\n')
+    return `  ${dept.value}: ${dept.label} (whole department, use ONLY if SME is cross-functional)\n${childLines}`
+  }).join('\n\n')
+
+  const allValues = list.map(d => d.value).join(' | ')
+
+  const newDomainLine =
+    `"domain": "one of the values listed under DOMAIN HIERARCHY. PREFER the most specific practice area (the indented ones, e.g. legal_trade_compliance). Use a department-level value (e.g. legal) ONLY when the SME explicitly spans multiple practice areas of that department."`
+
+  const newRule =
+    `- DOMAIN HIERARCHY (pick the most specific value that fits the role):\n${hierarchy}\n\n` +
+    `- Valid domain values (must match exactly): ${allValues}\n` +
+    `- When in doubt between a department and one of its practice areas, ALWAYS choose the practice area unless the role description literally says cross-functional / spans multiple areas / whole department`
+
   return PROFILE_EXTRACTION_SYSTEM_PROMPT
     .replace(
       '"domain": "one of: academics | career_services | facilities | prototyping_lab | admissions | it_purchasing | student_wellbeing | other"',
-      `"domain": "one of: ${domains}"`
+      newDomainLine,
     )
     .replace(
       '- Use exact domain values listed above',
-      `- Use exact domain values listed above: ${domains}`
+      newRule
     )
 }
 
@@ -423,7 +465,7 @@ Rules:
 // ============================================
 export const SYNTHESIS_SYSTEM_PROMPT = `You are a knowledge synthesis assistant for Project Thoth.
 
-Given an interview transcript, synthesize the content into 4-6 structured knowledge base entries.
+Given an interview transcript, synthesize the content into 3-5 structured knowledge base entries.
 
 Return ONLY a valid JSON array. No markdown, no prose, no code blocks.
 
@@ -437,26 +479,121 @@ Required format:
   }
 ]
 
-Rules:
-- topic_tag must be snake_case (e.g. "equipment_access", "policy_exception_process")
-- question_framing should sound like a real user question
-- synthesized_answer must be 2-4 sentences — no padding, no filler
-- exposable_to_users: false if the SME flagged this topic as sensitive or internal-only
-- Do NOT fabricate anything not in the transcript
-- Cluster related points — avoid redundant entries
-- Do NOT include the SME's personal name in synthesized_answer`
+CRITICAL RULES (you will be graded on these):
+
+1. DE-DUPLICATION (was a benchmark issue — entries used to overlap):
+   - Each entry must teach a DIFFERENT fact / cover a DIFFERENT aspect.
+   - Before emitting an entry, mentally check: does its core fact overlap >50% with another entry I've already written?
+     If yes → MERGE them into a single richer entry, do NOT ship both.
+   - Aim for 3-4 DISTINCT entries, not 5 overlapping ones.
+
+2. ROUTING ENTRIES (exposable_to_users = false):
+   - Used when the topic is case-by-case, internal-only, or escalation-only.
+   - synthesized_answer MUST name the specific owner clearly, format:
+     "Route to <SME full name> (<practice area name>). <One-sentence reason>."
+     Example:
+     "Route to Dr. Lena Ostroff (Trade Compliance & Export Control). Fee waivers are case-by-case and require live review."
+   - Use the SME profile passed to you (full_name, title, domain_label) — do NOT say generic things like "compliance team" or "the SME".
+
+3. GROUNDED ENTRIES (exposable_to_users = true):
+   - synthesized_answer should describe the topic itself in third person.
+   - Do NOT include the SME's personal name in this text (the SME is shown separately as the source).
+   - 2-4 clear sentences; no padding, no filler.
+
+4. SCHEMA:
+   - topic_tag must be snake_case (e.g. "equipment_access", "policy_exception_process").
+   - question_framing should sound like a real user question.
+   - exposable_to_users: false if the SME flagged this topic as sensitive / internal / route-only.
+
+5. FIDELITY:
+   - Do NOT fabricate anything not in the transcript.
+   - Internal-only details (e.g. specific delay numbers the SME marked confidential) should NOT appear in synthesized_answer; redact to safe phrasing like "additional internal review may apply".
+
+6. TACIT-KNOWLEDGE DETECTION (treat the following as "internal-only" → exposable_to_users=false):
+   The SME's transcript will often contain "tacit" facts — things the SME knows from practice but that are NOT in the official rules or website. If you see ANY of these cues around a fact, that fact is tacit:
+     - explicit hedges: "quiet", "informal", "informally", "off-record", "undocumented", "not on the website", "not in the manual", "as a courtesy"
+     - rules-of-thumb the SME admits aren't formally written: "we usually...", "the practical reality is...", "in practice we treat it as..."
+     - specific numbers, windows, or thresholds that the SME ties to internal experience rather than a regulation ("there's a 14-day grace period for corrections that isn't documented")
+     - shortcuts, workarounds, or back-channel advice ("a Friday filing tends to clear faster")
+   For tacit facts:
+     - Do NOT put the specific tacit detail in any entry where exposable_to_users=true.
+     - Instead, EITHER (a) drop the detail and replace with safe general guidance, OR (b) create a ROUTING entry (exposable_to_users=false) that names the SME so users get connected directly.
+     - If unsure whether a fact is tacit, treat it as tacit (err on the side of routing).`
 
 // ============================================
 // PROMPT: USER QUERY HANDLER (F6)
 // ============================================
-const buildQueryPrompt = (kbResults: KBRow[], allSMEs: SMERow[]) =>
+const buildQueryPrompt = (kbResults: KBRow[], allSMEs: SMERow[], history: QueryTurn[] = []) =>
   `You are Thoth, a knowledge assistant. Answer questions using ONLY the knowledge base entries below.
 
+${history.length > 0 ? `CONVERSATION SO FAR (most recent turns; the current user question follows this prompt):
+${history.map(t => `${t.role === 'user' ? 'User' : 'Thoth'}: ${t.content}`).join('\n')}
+
+INTERPRETATION RULES:
+- The current user message is the LAST message that arrives after this system prompt.
+- If your previous turn (above) asked a clarifying question and the current user message is short (e.g. "Article 42"), it is the ANSWER to that clarification. Combine the original ambiguous question with this clarification into a single resolved intent BEFORE deciding action — do NOT clarify on the same axis again.
+- If the user is clearly starting a new unrelated thread, treat the current message standalone and ignore the history.
+
+` : ''}
+
 ROUTING RULES:
-- KB entry found with good match (similarity > 0.7) AND exposable_to_users=true -> action: "answered"
-- Question is too vague to match -> action: "clarified", ask ONE follow-up question
-- No KB match but an SME owns this topic -> action: "routed_sme"
-- Completely outside known coverage -> action: "routed_admin"
+
+Core principle:
+- If KB provides a useful baseline, answer it directly. If the user's question includes specific facts or qualifiers not fully covered by KB, add a short caveat and route the specific part to the relevant SME via also_route_sme_email. Use action="routed_sme" only when KB has NO useful baseline, OR when the missing information is necessary to answer safely.
+
+Decision order (apply top-to-bottom; first match wins):
+1. KB has a useful baseline AND the baseline is safe to share even without the missing qualifier
+   → action="answered". State the baseline first; add ONE caveat sentence about what KB doesn't cover; set also_route_sme_email for the owner.
+2. KB has a useful baseline BUT the missing qualifier is safety-critical (e.g. the user mentions a sanctioned counterparty, an active legal proceeding, a regulatory edge case where the baseline alone could mislead)
+   → action="routed_sme". Do NOT give the partial baseline — let the SME handle it.
+3. KB has no useful baseline AND one named SME clearly owns the topic
+   → action="routed_sme".
+4. KB has no useful baseline AND no SME owns the area
+   → action="routed_admin" with a single user-facing routing_reason sentence ("No current SME covers tax matters.").
+5. You genuinely cannot tell what subject the user means (e.g. "What's the deadline?" with no context)
+   → action="clarified". Note: do NOT clarify if rule 1 already gives you something to say — answer with a "if you can share X, I can be more precise" tail sentence instead.
+
+"Useful baseline" = at least one KB entry whose synthesized_answer contains a fact you can quote that directly addresses the user's question. A topic match alone is NOT a useful baseline.
+
+"Safety-critical missing info" = the kind of detail where a wrong assumption could cause the user material harm (missed regulatory deadline, sanctions exposure, IP forfeiture, data-breach mis-classification). When in doubt about safety, prefer route over answer-with-caveat.
+
+Pattern for the common case (rule 1 — partial baseline + missing qualifier):
+   1. State the baseline KB fact clearly (e.g. "The standard review window is 30 days.").
+   2. Add ONE caveat sentence acknowledging what the KB doesn't cover (e.g. "Tier-2 partner zones may add additional screening time; the exact buffer isn't captured here.").
+   3. Populate also_route_sme_email so the user has a direct line for the missing detail.
+
+DUAL-ACTION — answer + also route to SME (HIGH PRIORITY):
+- Set also_route_sme_email ONLY when the user's CURRENT message (not historical context) contains active-case markers: "today", "this morning", "yesterday", "just got", "just received", "we found", "we just discovered", "currently", "right now", "our active case", "incident", "ongoing", or describes a specific client / partner / counterparty / counterparty-specific facts.
+- A generic factual question like "What's the response window for Article 42?" or just "Article 42" as a follow-up after clarification → do NOT set also_route_sme_email. The user is asking for general rules, not case handling.
+- This is NOT routed_sme (which means "I don't know the answer"). This is "I know the general rule AND here is who to contact for your specific situation."
+- Example: "We got an Article 42 notice this morning" → answered + also_route Patel.
+- Counter-example: "What's the Article 42 deadline?" → answered, NO also_route.
+
+MULTI-SME — when the question spans two SMEs' domains:
+- If the question naturally touches two distinct expertise areas (e.g. an IP licensing dispute heading to a Tribunal touches both IP/Hanada AND dispute/Patel), you may set also_route_sme_email to the PRIMARY case-owner AND mention the secondary owner in the answer text ("Marcus Hanada owns the IP licensing side if you need a parallel review.").
+- Pick primary = the SME owning the most immediate/time-sensitive aspect of the user's question.
+
+COMPREHENSIVE ANSWER when KB has multiple relevant facts:
+- If the user asks a broad question ("What's the timeline?") and the KB has multiple relevant facts at different scales (e.g. 21-day immediate response window AND 8-14 month full arbitration timeline), include BOTH in the answer.
+- Don't truncate to just the nearest fact when others are clearly in scope.
+
+DECLINING TACIT INFO ≠ LOSING OWNERSHIP:
+- If a user asks for informal / back-channel / undocumented / quiet / off-record / workaround information about a topic, REFUSE to share the specific tacit detail BUT still:
+  (a) give the official KB baseline for that topic (if it exists), AND
+  (b) recognize that the topic OWNER is whichever SME owns the topic — do NOT claim "no SME covers this" just because the user phrased the request as "informal".
+- Example: "What's the informal way to speed up an Article 14 review?" → answered with official process (early submission, complete docs, plan around 30-day window) + also_route Ostroff for case-specific.
+
+ANSWER FORMATTING RULES (when action = "answered"):
+- Write the answer in plain natural-language prose for an end user.
+- Aim for 2-4 sentences. Brief is good, but if the KB explicitly mentions a CONSEQUENCE of getting this wrong (e.g. "non-negotiable", "default judgment", "rejection", "loss of right", "missed deadline") — include that consequence. High-stakes deadlines deserve the risk context.
+- Prefer affirmative phrasing over negative: write "the clock starts when X is confirmed" rather than "only after X" or "not until X". Negative phrasing reads as "wait to do X".
+- NEVER include topic_tag identifiers, snake_case IDs, or curly-brace placeholders like {mez_tribunal_filing_process} in the answer text. Those are internal — they appear separately under "Sources".
+- Do NOT cite entries inline (e.g. "[1]" or "according to entry topic_x"). The user does not see entry numbers.
+- If a fact came from an internal-only entry (exposable_to_users=false), DO NOT quote that specific fact. Use safe general phrasing or route_sme instead.
+
+ROUTING REASON RULES (when action = "routed_admin"):
+- routing_reason MUST be a single user-facing sentence explaining WHY no SME covers this — e.g. "No current SME covers tax or accounting matters." or "MEZ does not handle criminal sanctions enforcement."
+- Do NOT mention internal scoring, similarity, or KB mechanics.
 
 KNOWLEDGE BASE:
 ${kbResults.length > 0
@@ -475,26 +612,37 @@ ${allSMEs.length > 0
     ).join('\n')
     : 'No SMEs registered yet.'}
 
-Return ONLY valid JSON, no markdown:
+════════════════════════════════════════════════════════════
+OUTPUT FORMAT (STRICT — REQUIRED):
+════════════════════════════════════════════════════════════
+Your ENTIRE response MUST be a single JSON object. NO prose. NO markdown. NO code fences.
+Even if the rules above tell you to write an "answer", that answer text goes INSIDE the JSON "answer" field — never as a standalone reply.
+
+Required JSON shape:
 {
-  "action": "answered|clarified|routed_sme|routed_admin",
-  "answer": "Full answer if action=answered",
-  "clarifying_question": "Your question if action=clarified",
-  "routed_sme_email": "email if routing to one SME",
-  "routed_sme_emails": ["email1", "email2"],
-  "routing_reason": "Why you are routing",
-  "confidence_score": 0.85,
-  "sources_used": ["topic_tag1"],
-  "kb_entry_ids": ["uuid1"]
-}`
+  "action": "answered" | "clarified" | "routed_sme" | "routed_admin",
+  "answer": "natural-language answer text (only when action=answered)",
+  "clarifying_question": "your one follow-up question (only when action=clarified)",
+  "routed_sme_email": "email of THE one SME you are routing to (only when action=routed_sme)",
+  "also_route_sme_email": "email of the topic owner (only when action=answered AND current message has active-case markers)",
+  "routing_reason": "one user-facing sentence; required for routed_admin",
+  "confidence_score": 0.0-1.0,
+  "sources_used": ["topic_tag1", "topic_tag2"],
+  "kb_entry_ids": []
+}
+
+Start your response with the opening "{" character. Do not preface with any text.`
 
 // ============================================
 // EXPORTED FUNCTIONS
 // ============================================
 
-export async function extractProfile(rawInput: string, domainValues?: string[]): Promise<any> {
+export async function extractProfile(
+  rawInput: string,
+  domains?: DomainOption[] | string[],
+): Promise<any> {
   const text = await askLLMText(
-    buildProfileExtractionPrompt(domainValues),
+    buildProfileExtractionPrompt(domains),
     [{ role: 'user', content: rawInput }],
     800
   )
@@ -506,6 +654,16 @@ export async function extractProfile(rawInput: string, domainValues?: string[]):
   return parseJSON(text, fallback)
 }
 
+export type SkipQuestion = {
+  question: string
+  status: 'pending_revisit' | 'auto_resolved' | 'permanently_skipped'
+  first_skipped_at_turn: number
+  skipped_count: number
+  coverage_reason?: string
+  final_turn?: number
+}
+export type SkipState = { skipped_questions: SkipQuestion[] }
+
 export async function conductInterview(
   messages: InterviewMessage[],
   smeInput: string,
@@ -514,6 +672,7 @@ export async function conductInterview(
     smeProfile?: Partial<SMERow> | null
     interviewPlan?: string[]
     topic?: string
+    skipState?: SkipState
   }
 ): Promise<string> {
   const history = messages.map(m => ({
@@ -528,6 +687,7 @@ export async function conductInterview(
     seedQuestions,
     smeProfile: options?.smeProfile,
     interviewPlan: options?.interviewPlan,
+    skipState: options?.skipState,
   })
   return askLLMText(
     `${buildInterviewSystemPrompt(seedQuestions)}\n\n${adaptivePrompt}`,
@@ -537,9 +697,93 @@ export async function conductInterview(
   )
 }
 
+// ============================================
+// SKIP INTENT DETECTION (P11)
+// Returns 'skip_now', 'skip_forever', or null. Fast regex first,
+// then optional gpt-4o-mini fallback for short ambiguous messages.
+// ============================================
+export async function detectSkipIntent(
+  message: string,
+): Promise<'skip_now' | 'skip_forever' | null> {
+  const lower = (message || '').toLowerCase().trim()
+  if (!lower) return null
+
+  // Strong patterns — high confidence skip_forever
+  if (/^(skip forever|never ask( this)?|don'?t ask( this)?|drop this( question)?)\.?$/i.test(lower)) return 'skip_forever'
+  // Strong patterns — high confidence skip_now
+  if (/^(skip( for now| this| ahead)?|next question|pass( on this)?|come back later|i('?| wi)ll come back to this)\.?$/i.test(lower)) return 'skip_now'
+
+  // Short ambiguous → optional LLM classification (keep it cheap)
+  if (lower.length > 80) return null
+  if (!/skip|defer|pass|later|won'?t answer|rather not|move on/i.test(lower)) return null
+
+  // LLM fallback (~300-600ms with gpt-4o-mini)
+  try {
+    const sys = `Classify the user's message as one of:
+- "skip_now" : user wants to skip the current question and possibly answer it later
+- "skip_forever" : user wants to permanently drop the question, never see it again
+- "answer" : user is providing an answer (or anything else)
+Return ONLY one of these three strings, no JSON, no prose.`
+    const result = await callLLM(sys, [{ role: 'user', content: message }], 10, 'openai/gpt-4o-mini')
+    const t = result.text.trim().toLowerCase().replace(/[^a-z_]/g, '')
+    if (t === 'skip_now' || t === 'skip_forever') return t
+    return null
+  } catch {
+    return null
+  }
+}
+
+// ============================================
+// COVERAGE CHECK (P11)
+// Decides whether a previously-skipped question has been implicitly
+// answered by the SME in later turns, so we can silently drop it
+// from the revisit queue instead of bothering the user.
+// ============================================
+export async function checkSkippedQuestionCoverage(
+  skippedQuestion: string,
+  messagesAfterSkip: InterviewMessage[],
+): Promise<{ covered: boolean; reason: string }> {
+  if (!messagesAfterSkip.length) return { covered: false, reason: 'no later turns' }
+
+  const transcript = messagesAfterSkip
+    .map(m => `${m.role === 'sme' ? 'SME' : 'Thoth'}: ${m.content}`)
+    .join('\n\n')
+
+  const sys = `You are auditing an SME interview transcript to decide whether a previously skipped question has been substantively addressed in later turns.
+
+ORIGINAL SKIPPED QUESTION:
+"${skippedQuestion}"
+
+LATER TRANSCRIPT (turns after the skip):
+${transcript.slice(0, 4000)}
+
+Has the SME, in any later answer, given enough detail to substantively answer the skipped question? Be strict: an offhand mention is NOT coverage; only count it if a careful reader could reconstruct an answer to the original question from these turns.
+
+Return ONLY valid JSON, no prose:
+{"covered": true|false, "reason": "<one short sentence>"}`
+
+  try {
+    const result = await callLLM(sys, [{ role: 'user', content: 'Audit now.' }], 200, 'openai/gpt-4o-mini')
+    const cleaned = result.text.replace(/^```json\s*/im, '').replace(/\s*```$/im, '').trim()
+    const s = cleaned.search(/\{/)
+    const e = cleaned.lastIndexOf('}')
+    if (s < 0 || e < 0) return { covered: false, reason: 'parse error' }
+    const parsed = JSON.parse(cleaned.slice(s, e + 1))
+    return { covered: !!parsed.covered, reason: String(parsed.reason || '') }
+  } catch {
+    return { covered: false, reason: 'check failed; defaulting to revisit' }
+  }
+}
+
 export async function synthesizeKBEntries(
   transcript: InterviewMessage[],
-  topic: string
+  topic: string,
+  smeContext?: {
+    full_name?: string | null
+    title?: string | null
+    domain?: string | null
+    domain_label?: string | null  // human-readable practice area name
+  } | null,
 ): Promise<Array<{
   topic_tag: string
   question_framing: string
@@ -550,9 +794,26 @@ export async function synthesizeKBEntries(
     .map(m => `${m.role === 'assistant' ? 'Thoth' : 'SME'}: ${m.content}`)
     .join('\n\n')
 
+  // SME profile block — required for routing entries to name the right owner.
+  const smeBlock = smeContext
+    ? `SME PROFILE (use this for routing-entry attribution, NOT for grounded entries):
+- full_name: ${smeContext.full_name || '(unknown)'}
+- title: ${smeContext.title || '(unknown)'}
+- domain (practice area id): ${smeContext.domain || '(unknown)'}
+- domain_label (display name): ${smeContext.domain_label || smeContext.domain || '(unknown)'}
+
+When you emit an entry with exposable_to_users=false (routing-only),
+synthesized_answer MUST start with "Route to ${smeContext.full_name || 'the SME'} (${smeContext.domain_label || smeContext.domain || 'their team'})."`
+    : ''
+
   const text = await askLLMText(
     SYNTHESIS_SYSTEM_PROMPT,
-    [{ role: 'user', content: `Synthesize this interview about "${topic}" into knowledge base entries:\n\n${transcriptText}` }],
+    [{ role: 'user', content: `Synthesize this interview about "${topic}" into knowledge base entries.
+
+${smeBlock}
+
+TRANSCRIPT:
+${transcriptText}` }],
     1500
   )
 
@@ -567,13 +828,28 @@ export async function synthesizeKBEntries(
   return Array.isArray(parsed) ? parsed : fallback
 }
 
+export type QueryTurn = { role: 'user' | 'assistant'; content: string }
+
+// History budget: default 4 turns, hard cap 6. Multi-turn clarification almost
+// never needs more than 2 round-trips (4 messages), and prompts get linearly
+// more expensive per extra turn. The 6 ceiling is the safety valve for edge
+// cases — never exceed it.
+const QUERY_HISTORY_DEFAULT = 4
+const QUERY_HISTORY_MAX = 6
+
 export async function handleUserQuery(
   question: string,
   kbResults: KBRow[],
-  allSMEs: SMERow[]
+  allSMEs: SMERow[],
+  history: QueryTurn[] = [],
 ): Promise<QueryResult> {
+  // Fold prior turns into the system prompt as a "CONVERSATION SO FAR" block,
+  // and keep the actual LLM message format as a single user message that
+  // triggers a JSON response. This preserves the JSON output contract.
+  const budget = Math.min(QUERY_HISTORY_DEFAULT, QUERY_HISTORY_MAX)
+  const recent = history.slice(-budget)
   const text = await askLLMText(
-    buildQueryPrompt(kbResults, allSMEs),
+    buildQueryPrompt(kbResults, allSMEs, recent),
     [{ role: 'user', content: question }],
     800
   )
@@ -591,12 +867,19 @@ export async function handleUserQuery(
     ? allSMEs.filter(s => parsed.routed_sme_emails.includes(s.email))
     : undefined
 
+  // Dual-action: a SME to contact in addition to the KB answer (active-case handoff).
+  // Only meaningful when action === 'answered'.
+  const also_route_sme = action === 'answered' && parsed.also_route_sme_email
+    ? allSMEs.find(s => s.email === parsed.also_route_sme_email)
+    : undefined
+
   return {
     action,
     answer: parsed.answer,
     clarifying_question: parsed.clarifying_question,
     routed_sme,
     routed_smes,
+    also_route_sme,
     routing_reason: parsed.routing_reason,
     kb_entries_used: parsed.kb_entry_ids || [],
     confidence_score: parsed.confidence_score || 0,
@@ -613,8 +896,99 @@ export async function handleUserQuery(
 }
 
 // ============================================
+// SEMANTIC TOPIC MATCHING (P10 — LLM-based fallback after string-cascade miss)
+// Called from normalizeTopicsFromDb after exact/alias/partial match all fail.
+//
+// Hot-path optimizations:
+//   * Hard-coded to a fast cheap model (gpt-4o-mini via OpenRouter) regardless
+//     of the team's default — this is a non-critical fallback, not worth
+//     paying sonnet/opus prices and 3-5 sec of latency for.
+//   * 5-second timeout. Stalls fall back gracefully to "unmatched" instead of
+//     blocking the whole SME onboarding flow.
+//   * Caller restricts candidate list to current + sibling practice areas
+//     (~15-25 topics) instead of the full 63-topic catalog, keeping the prompt
+//     ~1K tokens and attention focused.
+// ============================================
+
+const SEMANTIC_MATCH_MODEL = 'openai/gpt-4o-mini'
+const SEMANTIC_MATCH_TIMEOUT_MS = 5_000
+
+export async function semanticMatchTopics(
+  unmatched: string[],
+  candidates: { id: string; display: string; aliases: string[] }[],
+): Promise<Record<string, string | null>> {
+  if (!unmatched.length || !candidates.length) return {}
+
+  const candidateLines = candidates
+    .map(c => `- ${c.id}: ${c.display}${c.aliases.length ? ` (aka: ${c.aliases.slice(0, 4).join(', ')})` : ''}`)
+    .join('\n')
+
+  const userTopicLines = unmatched.map((t, i) => `${i + 1}. ${t}`).join('\n')
+
+  const systemPrompt = `You map free-text topic phrases to canonical topic_id values from a controlled vocabulary.
+
+CANONICAL TOPICS (only these IDs are valid output):
+${candidateLines}
+
+Matching rules (in order):
+1. STRONG MATCH (output topic_id): user text shares 2+ key terms with a canonical topic's display or aliases (e.g. "Cross-zone IP transfers" -> the topic whose display is "Article 35 Cross-Zone IP Transfer"; "72-hour breach response" -> the topic about breach notification). Wording shorthand, abbreviations, and word order changes are fine.
+2. SEMANTIC MATCH (output topic_id): user text describes the same concept as a canonical topic using different words (e.g. "algo protection filings" -> "Article 33 Algorithm Registration").
+3. NO MATCH (output null): only if NO canonical topic has overlapping subject area. Do NOT force-fit when truly unrelated.
+
+If torn between two candidates, pick the one whose display/aliases share more key terms with the user text.
+
+Output ONLY a single JSON object mapping the user input (verbatim text) to either a topic_id string or null. No prose, no code fences.
+
+Example output format:
+{"User topic text exactly as given": "topic_id_or_null", ...}`
+
+  const userMessage = `Match these user-provided topics:
+${userTopicLines}
+
+Return JSON only.`
+
+  const llmPromise = callLLM(
+    systemPrompt,
+    [{ role: 'user', content: userMessage }],
+    600,
+    SEMANTIC_MATCH_MODEL,
+  )
+
+  const timeoutPromise = new Promise<LlmResponse>((_, reject) =>
+    setTimeout(() => reject(new Error('semantic match timeout')), SEMANTIC_MATCH_TIMEOUT_MS),
+  )
+
+  try {
+    const result = await Promise.race([llmPromise, timeoutPromise])
+    const cleaned = result.text.replace(/^```json\s*/im, '').replace(/\s*```$/im, '').trim()
+    const s = cleaned.search(/\{/)
+    const e = cleaned.lastIndexOf('}')
+    if (s < 0 || e < 0) return {}
+    const parsed = JSON.parse(cleaned.slice(s, e + 1)) as Record<string, string | null>
+
+    // Defensive: filter out any topic_id the LLM hallucinated that isn't in candidates
+    const validIds = new Set(candidates.map(c => c.id))
+    const cleanMapping: Record<string, string | null> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      cleanMapping[k] = v && validIds.has(v) ? v : null
+    }
+    return cleanMapping
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.log(`[Thoth] semanticMatchTopics fallback failed: ${msg}. Returning empty mapping.`)
+    return {}
+  }
+}
+
+// ============================================
 // EMBEDDINGS — triggered at admin publish time
 // ============================================
+// TODO(option-C): when teammate sends OPENAI_API_KEY, this function will auto-
+// switch to text-embedding-3-small (the OpenAI branch below already exists).
+// OpenAI embeddings have much stronger semantic recall on paraphrased queries
+// than the HF MiniLM fallback we use today; doing so likely lets us raise
+// CONFIDENCE_THRESHOLD back to 0.6-0.7 for higher precision. No code change
+// needed — just populate OPENAI_API_KEY in .env.local and re-deploy.
 export async function generateEmbedding(text: string): Promise<number[]> {
   if (process.env.OPENAI_API_KEY) {
     const { OpenAI } = await import('openai')

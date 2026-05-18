@@ -109,6 +109,10 @@ export interface QueryResult {
   clarifying_question?: string
   routed_sme?: SMEProfile
   routed_smes?: SMEProfile[]
+  // Dual-action handoff: an SME to contact in addition to the KB answer.
+  // Set when action === 'answered' AND the user's question describes an
+  // active / time-sensitive case that the KB rule doesn't fully cover.
+  also_route_sme?: SMEProfile
   routing_reason?: string
   kb_entries_used: string[]
   confidence_score: number
@@ -167,6 +171,8 @@ export interface ChatMessage {
   metadata?: {
     action?: QueryAction
     routed_sme?: SMEProfile
+    also_route_sme?: SMEProfile
+    routing_reason?: string
     confidence?: number
     sources?: string[]
   }

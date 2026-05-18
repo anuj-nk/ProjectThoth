@@ -41,6 +41,16 @@ export default function UserChat({ sessionId, initialMessage }: { sessionId: str
       timestamp: new Date().toISOString()
     }
 
+    // Build conversation payload: skip the index-0 welcome message; include
+    // the most recent turns plus the new user message. The API treats the last
+    // user message as the current question; the rest is context for multi-turn
+    // clarification follow-ups.
+    // Budget: 4 prior turns + 1 new user message = up to 5 messages on the wire.
+    // Server further caps history to its own budget; this keeps payload small.
+    const HISTORY_BUDGET = 4
+    const priorTurns = messages.slice(1).slice(-HISTORY_BUDGET).map(m => ({ role: m.role, content: m.content }))
+    const apiMessages = [...priorTurns, { role: 'user' as const, content: text }]
+
     setMessages(prev => [...prev, userMsg])
     setLoading(true)
 
@@ -48,7 +58,7 @@ export default function UserChat({ sessionId, initialMessage }: { sessionId: str
       const res = await fetch('/api/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: text, session_id: sessionId })
+        body: JSON.stringify({ messages: apiMessages, session_id: sessionId })
       })
 
       const data = await res.json()
@@ -62,6 +72,8 @@ export default function UserChat({ sessionId, initialMessage }: { sessionId: str
         metadata: {
           action: result.action,
           routed_sme: result.routed_sme,
+          also_route_sme: result.also_route_sme,
+          routing_reason: result.routing_reason,
           confidence: result.confidence_score,
           sources: result.sources as any
         }
@@ -170,6 +182,8 @@ function MessageBubble({ message }: { message: ChatMessage }) {
   const isUser = message.role === 'user'
   const action = message.metadata?.action
   const sme = message.metadata?.routed_sme
+  const alsoRouteSme = message.metadata?.also_route_sme
+  const routingReason = message.metadata?.routing_reason
   const sources = message.metadata?.sources as any[]
 
   return (
@@ -226,7 +240,7 @@ function MessageBubble({ message }: { message: ChatMessage }) {
                 >
                   <span style={{ fontSize: 13, color: 'var(--text-3)' }}>📄</span>
                   <span style={{ fontSize: 14, color: '#191919', fontWeight: 500 }}>
-                    {s.topic_tag || s}{s.sme_name ? ` · ${s.sme_name}` : ''}
+                    {humanizeTag(s.topic_tag || s)}{s.sme_name ? ` · ${s.sme_name}` : ''}
                   </span>
                 </div>
               ))}
@@ -236,45 +250,63 @@ function MessageBubble({ message }: { message: ChatMessage }) {
 
         {/* === sme_redirect: expert card with Sparkle === */}
         {action === 'routed_sme' && sme && (
-          <div style={{ marginTop: 10, background: 'white', border: '1px solid var(--border)', borderRadius: 24, padding: '20px 22px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
-              <Sparkles size={14} color="var(--tm-magenta)" fill="var(--tm-magenta)" />
-              <p style={{ fontSize: 12, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--tm-magenta)' }}>Routed to Expert</p>
-            </div>
-            <p style={{ fontSize: 17, fontWeight: 700, color: '#000000', marginBottom: 4 }}>{sme.full_name}</p>
-            {sme.title && <p style={{ fontSize: 14, color: 'var(--text-3)', marginBottom: 12 }}>{sme.title}</p>}
-            {sme.email && (
-              <a
-                href={`mailto:${sme.email}`}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  padding: '9px 20px',
-                  borderRadius: 999,
-                  background: 'var(--tm-magenta)',
-                  color: 'white',
-                  fontSize: 14,
-                  fontWeight: 700,
-                  textDecoration: 'none',
-                  transition: 'background 0.15s'
-                }}
-              >
-                Contact via Email
-              </a>
-            )}
-          </div>
+          <ExpertCard sme={sme} eyebrow="Routed to Expert" />
         )}
 
-        {/* === admin_fallback: quiet ink-50 card === */}
+        {/* === dual-action: KB answer + recommended expert for active cases === */}
+        {action === 'answered' && alsoRouteSme && (
+          <ExpertCard
+            sme={alsoRouteSme}
+            eyebrow="For your active case, contact"
+            sub={routingReason || 'This SME owns the topic and can handle case-specific details.'}
+          />
+        )}
+
+        {/* === admin_fallback: compact status badge (prose lives in the bubble above) === */}
         {action === 'routed_admin' && (
-          <div style={{ marginTop: 10, background: '#F6F6F6', border: '1px solid var(--border)', borderRadius: 24, padding: '16px 20px' }}>
-            <p style={{ fontSize: 14, color: '#191919', lineHeight: 1.6 }}>
-              This question is outside what our SMEs currently cover. We have logged it for the admin team.
-            </p>
-            <p style={{ fontSize: 12, color: 'var(--text-3)', marginTop: 6, fontFamily: "'SF Mono', Monaco, monospace" }}>Logged for review</p>
+          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--text-3)', fontFamily: "'SF Mono', Monaco, monospace" }}>
+              ⓘ Logged for admin review
+            </span>
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+// ============================================
+// Expert contact card (reused for routed_sme and dual-action handoff)
+// ============================================
+function ExpertCard({ sme, eyebrow, sub }: { sme: SMEProfile; eyebrow: string; sub?: string }) {
+  return (
+    <div style={{ marginTop: 10, background: 'white', border: '1px solid var(--border)', borderRadius: 24, padding: '20px 22px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
+        <Sparkles size={14} color="var(--tm-magenta)" fill="var(--tm-magenta)" />
+        <p style={{ fontSize: 12, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--tm-magenta)' }}>{eyebrow}</p>
+      </div>
+      <p style={{ fontSize: 17, fontWeight: 700, color: '#000000', marginBottom: 4 }}>{sme.full_name}</p>
+      {sme.title && <p style={{ fontSize: 14, color: 'var(--text-3)', marginBottom: sub ? 8 : 12 }}>{sme.title}</p>}
+      {sub && <p style={{ fontSize: 13, color: 'var(--text-3)', marginBottom: 12, lineHeight: 1.5 }}>{sub}</p>}
+      {sme.email && (
+        <a
+          href={`mailto:${sme.email}`}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            padding: '9px 20px',
+            borderRadius: 999,
+            background: 'var(--tm-magenta)',
+            color: 'white',
+            fontSize: 14,
+            fontWeight: 700,
+            textDecoration: 'none',
+            transition: 'background 0.15s'
+          }}
+        >
+          Contact via Email
+        </a>
+      )}
     </div>
   )
 }
@@ -319,16 +351,44 @@ function TypingIndicator() {
 function formatResponse(result: QueryResult): string {
   switch (result.action) {
     case 'answered':
-      return result.answer || 'I found some information but could not format a response.'
+      return stripLeakedTags(result.answer || 'I found some information but could not format a response.')
     case 'clarified':
       return result.clarifying_question || 'Could you provide more details?'
     case 'routed_sme': {
       const smeName = result.routed_sme?.full_name || 'the appropriate expert'
       return `I don't have a complete answer in the knowledge base for this. I'm connecting you with ${smeName}, who owns this area.`
     }
-    case 'routed_admin':
-      return "This question falls outside our current knowledge base coverage. I've logged it for the admin team — they'll make sure this knowledge gets captured."
+    case 'routed_admin': {
+      // Include the LLM's "why" reason if we have one, so the user understands
+      // what category isn't covered (e.g. "No current SME covers tax matters.")
+      const reason = result.routing_reason?.trim()
+      const base = "This question falls outside our current SME coverage."
+      const tail = "I've logged it for the admin team."
+      return reason ? `${base} ${reason} ${tail}` : `${base} ${tail}`
+    }
     default:
-      return result.answer || 'Please try rephrasing your question.'
+      return stripLeakedTags(result.answer || 'Please try rephrasing your question.')
   }
+}
+
+// ============================================
+// Tag helpers — keep internal IDs out of user-facing text
+// ============================================
+function humanizeTag(tag: unknown): string {
+  if (typeof tag !== 'string') return ''
+  // strip braces / brackets, then snake_case → Title Case
+  const clean = tag.replace(/^[{[(]|[}\])]$/g, '').trim()
+  if (!clean) return ''
+  return clean
+    .split(/[_\s]+/)
+    .filter(Boolean)
+    .map(w => w.length <= 3 ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ')
+}
+
+// Defence-in-depth: strip any {topic_tag_like_this} placeholder that slipped
+// through the LLM prompt. Replaces with a humanized version inline.
+function stripLeakedTags(text: string): string {
+  if (!text) return text
+  return text.replace(/\{([a-z0-9_]+)\}/g, (_m, tag) => humanizeTag(tag))
 }
