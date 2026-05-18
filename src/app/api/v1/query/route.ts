@@ -45,7 +45,33 @@ export async function POST(req: NextRequest) {
 
     let responsePayload: any
 
-    if (topScore >= CONFIDENCE_THRESHOLD && kbResults.some((e: any) => e.exposable_to_users)) {
+    // Question-shape pre-filter: even if KB has high similarity, certain question
+    // shapes are NOT fact-seeking. Don't take the answer path for them; send to
+    // routing/clarification so the LLM picks the right SME (or asks back).
+    const qTrimmed = question.trim()
+    // Catches contact-seeking patterns at the start OR after a comma (e.g.
+    // "we had a data breach 2 days ago, who do I notify?"). The signal is:
+    // "who/which expert" + a notify/contact/handle verb OR "I/we" pronoun.
+    const wantsContact = (
+      /^\s*(who\s+|which\s+(expert|sme|team|person|specialist)|i\s+need\s+(help|someone)|can\s+(someone|anyone)\b)/i.test(qTrimmed)
+      || /\bwho\s+(do|should|can|would)\s+(i|we|you)\b/i.test(qTrimmed)
+      || /\bwho\s+(handles|certifies|reviews|owns|covers|approves)\b/i.test(qTrimmed)
+      || /,\s*who\s+/i.test(qTrimmed)
+    )
+    // Very short / preamble-only / topic-named-but-no-question → wants clarification
+    const wantsClarify = (
+      qTrimmed.length < 50 && !/[?]/.test(qTrimmed) &&
+      /^(i\s+have\s+a\s+question|tell\s+me\s+about|i\s+need\s+help|can\s+you\s+help)/i.test(qTrimmed)
+    ) || /^\s*what'?s\s+the\s+process\s*\??\s*$/i.test(qTrimmed)
+    const forceRoutingPath = wantsContact || wantsClarify
+
+    // Answer path requires the TOP exposable entry (not just any top-5 entry)
+    // to exceed the threshold. Otherwise routing-only entries with high similarity
+    // mask out the real answer-path eligibility and we ship "I don't have that info"
+    // with an unrelated source instead of correctly routing to the topic owner.
+    const topExposable = kbResults.find((e: any) => e.exposable_to_users)
+    const topExposableScore = topExposable?.similarity ?? 0
+    if (!forceRoutingPath && topExposableScore >= CONFIDENCE_THRESHOLD) {
       // ============ Answer path: grounded + cited + multi-turn ============
       const exposable = kbResults.filter((e: any) => e.exposable_to_users)
 

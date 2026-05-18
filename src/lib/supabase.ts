@@ -15,6 +15,40 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey)
 export const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey)
 
 // ============================================
+// HELPERS
+// ============================================
+/**
+ * Postgres `TEXT[]` returned via RPC arrives as a string literal like
+ * `"{tag_a,tag_b,\"with comma\"}"`. Regular table SELECTs auto-parse to a
+ * JS array, but RPC results don't — so we normalize at the boundary.
+ *
+ * Without this, downstream code that does Array.isArray checks or topic_tag
+ * comparisons silently fails and {topic_tag} braces leak into user-facing UI.
+ */
+export function parsePgTextArray(input: unknown): string[] {
+  if (Array.isArray(input)) return input.map(String)
+  if (input == null) return []
+  if (typeof input !== 'string') return [String(input)]
+  const s = input.trim()
+  if (!s) return []
+  if (!s.startsWith('{') || !s.endsWith('}')) return [s]
+  const body = s.slice(1, -1).trim()
+  if (!body) return []
+  // Split on commas not inside double quotes; strip surrounding quotes; unescape \"
+  const out: string[] = []
+  let cur = ''
+  let inQuotes = false
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]
+    if (ch === '"' && body[i - 1] !== '\\') { inQuotes = !inQuotes; continue }
+    if (ch === ',' && !inQuotes) { out.push(cur); cur = ''; continue }
+    cur += ch
+  }
+  if (cur.length) out.push(cur)
+  return out.map(x => x.replace(/\\"/g, '"').trim()).filter(Boolean)
+}
+
+// ============================================
 // SME PROFILE OPERATIONS
 // ============================================
 
@@ -190,15 +224,29 @@ export const kbApi = {
   async semanticSearch(
     embedding: number[],
     threshold: number = 0.75,
-    limit: number = 5
+    limit: number = 5,
+    opts: { exposable_only?: boolean } = {},
   ) {
+    // Over-fetch when filtering so we still return `limit` exposable hits
+    // even if some matches are internal-only (exposable_to_users=false) entries.
+    const fetchCount = opts.exposable_only ? limit * 3 : limit
     const { data, error } = await supabaseAdmin.rpc('match_kb_entries', {
       query_embedding: embedding,
       match_threshold: threshold,
-      match_count: limit
+      match_count: fetchCount,
     })
     if (error) throw error
-    return data || []
+    // Postgres returns TEXT[] from the RPC as the literal string "{a,b,c}".
+    // Normalize back to a real JS array so downstream code (LLM prompt rendering,
+    // source mapping, UI display) doesn't see {topic_tag} braces leak through.
+    const rows = (data || []).map((r: any) => ({
+      ...r,
+      topic_tag: parsePgTextArray(r.topic_tag),
+    }))
+    if (opts.exposable_only) {
+      return rows.filter((r: any) => r.exposable_to_users === true).slice(0, limit)
+    }
+    return rows.slice(0, limit)
   },
 
   async getDueForReview() {
@@ -569,14 +617,30 @@ export const kbV1Api = {
     if (error) throw error
   },
 
-  async semanticSearch(embedding: number[], threshold: number = 0.5, limit: number = 5) {
+  async semanticSearch(
+    embedding: number[],
+    threshold: number = 0.5,
+    limit: number = 5,
+    opts: { exposable_only?: boolean } = {},
+  ) {
+    // Over-fetch when filtering so we still return `limit` exposable hits
+    // even if some matches are internal-only entries.
+    const fetchCount = opts.exposable_only ? limit * 3 : limit
     const { data, error } = await supabaseAdmin.rpc('match_kb_entries', {
       query_embedding: embedding,
       match_threshold: threshold,
-      match_count: limit
+      match_count: fetchCount,
     })
     if (error) throw error
-    return data || []
+    // Postgres TEXT[] arrives from RPC as "{a,b}" string — normalize to array.
+    const rows = (data || []).map((r: any) => ({
+      ...r,
+      topic_tag: parsePgTextArray(r.topic_tag),
+    }))
+    if (opts.exposable_only) {
+      return rows.filter((r: any) => r.exposable_to_users === true).slice(0, limit)
+    }
+    return rows.slice(0, limit)
   }
 }
 
