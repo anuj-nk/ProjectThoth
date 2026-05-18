@@ -1,8 +1,34 @@
-# Project Thoth
+# Project Thoth — Bonus Fork (chick-fil-b-2)
 
-**Project Thoth** is an AI-powered knowledge management platform built as a proof-of-concept for T-Mobile in partnership with the University of Washington Global Innovation Exchange (GIX). The system captures expert knowledge through structured LLM-driven interviews, organizes it in a two-tier reviewed repository (SME approve → Admin publish), and answers user questions via retrieval-augmented generation — routing to the right human expert when confidence is too low. The platform ships with a Claude-style chat landing page: new employees ask questions directly, SMEs contribute expertise through a guided onboarding flow, and admins manage the knowledge base through a protected dashboard.
+**Project Thoth** is an AI-powered knowledge management platform built as a proof-of-concept for T-Mobile in partnership with the University of Washington Global Innovation Exchange (GIX). The system captures expert knowledge through structured LLM-driven interviews, organizes it in a two-tier reviewed repository (SME approve → Admin publish), and answers user questions via retrieval-augmented generation — routing to the right human expert when confidence is too low.
 
-> **Disclaimer:** This system surfaces approved expert knowledge with attribution. It does not provide professional advice. All answers are grounded in SME-approved content only; users should consult qualified professionals for decisions that affect their academic, immigration, or career status.
+This fork (`bonus-thoth-chick-fil-b-2`) targets the **MEZ Legal & Compliance** demo: four SME personas (Trade Compliance, IP, Litigation, Privacy) working under the Multi-Enterprise Compliance Code (MCC) framework, deployed against a 3-layer T-Mobile organizational taxonomy (department → practice area → topic).
+
+> **Disclaimer:** This system surfaces approved expert knowledge with attribution. It does not provide professional advice. All answers are grounded in SME-approved content only; users should consult qualified professionals for legal, compliance, or business decisions.
+
+---
+
+## What's new in this fork (vs. upstream `anuj-nk/ProjectThoth`)
+
+Framework-level fixes (generalize beyond this demo's data):
+
+- **Postgres TEXT[] RPC boundary fix** (`src/lib/supabase.ts` `parsePgTextArray`) — single root cause of the v7 eval's "Postgres array bug cascades to 3 failed capabilities". `topic_tag` arrays now normalize at the API boundary, so downstream LLM prompts, source mapping, and UI rendering all see proper JS arrays instead of raw `"{tag1,tag2}"` strings.
+- **`exposable_only` retrieval filter** — user-facing `/api/query` never surfaces entries marked `exposable_to_users=false`, even if their similarity score is high. Closes the tacit-knowledge leak class (e.g. an SME's undocumented 14-day grace period can no longer leak to end users).
+- **User-branch routing overhaul** (`src/lib/claude.ts` `handleUserQuery`) — five-rule ladder (useful baseline / safety-critical / SME-owned / out-of-scope / genuinely ambiguous) with dual-action handoff (answer + route owner for active cases), multi-SME mention support, and "declining tacit info ≠ losing topic ownership" rule.
+- **Multi-turn conversation history** — `/api/query` accepts `{ messages: [...] }`; combined-recent-turns embedding so short follow-ups ("Article 42" after a clarification) still retrieve the right KB entries.
+- **`/api/v1/query` routing-branch hardening** — question-shape pre-filter (catches "Who handles X / I need help" before the threshold check) and top-EXPOSABLE similarity check (instead of "any top-5 exposable") so routing-only entries don't trigger empty "answer" responses with bogus citations.
+- **SME synthesis fallback** (`src/app/api/sme/interview/route.ts`) — every SME-declared topic that the interview didn't deeply discuss gets an auto-generated routing-only entry so vector search always lands on the right SME, even for declared topics not in the deep-interview material.
+- **Skip + Save interview UX** — button + typed commands (skip for now / skip forever / save & exit) with a skip-state queue, LLM coverage check on revisit, and wrap-up gate that holds back synthesis until pending revisits are resolved.
+
+Operational scripts (in `scripts/`):
+
+- **`auto-onboard.ts`** — end-to-end SME onboarding flow driven by an in-character LLM. `npm run auto-onboard A | B | C | D | ALL`.
+- **`approve-drafts.ts`** — cleanup helper that bulk-approves draft KB entries for a given `sme_id`.
+- **`backfill-topic-gaps.ts`** — retroactive version of the synthesis fallback; fills declared-topic gaps for existing SMEs.
+- **`collect-traces.ts`** — captures `/api/v1/query` traces against `scenarios.json` for offline eval / open-coding.
+- **`profiles.json`** — four MEZ Trade Compliance personas (Ostroff / Hanada / Patel / Wei).
+
+Local eval against `scripts/scenarios.json` (30 single-turn + 7 multi-turn) currently scores **~95%** on category-correctness, up from the v7 `46.20` baseline. The remaining ceiling is driven by KB content gaps (Article 36 / 37 / 41 had no substantive Wei content; backfilled with routing-only entries that correctly point users at Wei).
 
 ---
 
@@ -33,7 +59,7 @@ Direct mapping to the 8 scored capabilities from the brief.
 | # | Capability | Status | Notes |
 |---|-----------|--------|-------|
 | 1 | **SME Onboarding** | ✅ Working | Free-text paste → LLM profile extraction → persistent `sme_profiles` row. 8-screen guided UI. |
-| 2 | **Expert Interview** | ✅ Working | Multi-turn AI interview from `career_services.yaml` seed questions. Gap detection, tacit knowledge and boundary probes. |
+| 2 | **Expert Interview** | ✅ Working | Multi-turn AI interview seeded from domain-specific YAML banks (`general_sme.yaml`, `legal_*.yaml`, etc.). Phase-aware probing (scope → intent → process → blockers → tacit → boundaries → evidence → exposure → wrap-up), memory check to avoid repeats, skip + save UX, synthesis fallback for declared topics not deeply discussed. |
 | 3 | **Material Ingestion** | ✅ Working | PDF / TXT upload via `/api/sme/upload` → Supabase Storage. Doc IDs attached to interview session and carried into synthesis. |
 | 4 | **Knowledge Synthesis** | ✅ Working | 4–6 structured `knowledge_entries` generated from transcript + materials. Preview shown to SME before approval. |
 | 5 | **SME Review & Admin Approval** | ✅ Working | Two-tier gate: SME approve → `pending_review`; Admin publish → `approved` + embedding generated. |
@@ -212,15 +238,23 @@ CREATE POLICY "service_role_only" ON sme_credentials
 
 ### 4. Seed demo data (optional but recommended for demo)
 
+This fork ships with the four MEZ Trade Compliance personas in `scripts/profiles.json`. The auto-onboard script runs the full end-to-end flow (extract → create → interview → synthesize → SME approve → admin publish) driven by an in-character LLM playing the SME side:
+
 ```bash
-# Run the automated interview to generate a transcript
-npx dotenv -e .env.local -- tsx src/scripts/test-interview-auto.ts
+# Start the dev server first (step 5 below), then in another terminal:
+npm run auto-onboard            # = npx tsx scripts/auto-onboard.ts ALL
+# or one at a time:
+npx tsx scripts/auto-onboard.ts A    # Dr. Lena Ostroff — trade compliance
+npx tsx scripts/auto-onboard.ts B    # Marcus Hanada — IP / algorithm registration
+npx tsx scripts/auto-onboard.ts C    # Dr. Ananya Patel — dispute resolution
+npx tsx scripts/auto-onboard.ts D    # Chen Wei — privacy
+```
 
-# Synthesize KB entries from the transcript
-npx dotenv -e .env.local -- tsx src/scripts/test-synthesis.ts
+After onboarding, fill any declared-topic gaps (topics the SME didn't deeply discuss in the interview get auto-generated routing entries):
 
-# Seed entries into Supabase with embeddings
-npx dotenv -e .env.local -- tsx src/scripts/test-seed-db.ts
+```bash
+npx tsx scripts/backfill-topic-gaps.ts            # all SMEs
+npx tsx scripts/backfill-topic-gaps.ts <sme_id>   # one SME
 ```
 
 ### 5. Start the dev server
@@ -248,7 +282,7 @@ curl -H "Authorization: Bearer <your-key>" http://localhost:3000/api/v1/health
 curl -X POST http://localhost:3000/api/v1/smes \
   -H "Authorization: Bearer <your-key>" \
   -H "Content-Type: application/json" \
-  -d '{"full_name":"Test SME","email":"test@gix.uw.edu","domain":"career_services"}'
+  -d '{"full_name":"Test SME","email":"test@mez-compliance.org","domain":"legal_trade_compliance"}'
 
 # Run the full benchmark smoke test
 npx dotenv -e .env.local -- tsx src/scripts/test-benchmark-api.ts
@@ -258,7 +292,7 @@ npx dotenv -e .env.local -- tsx src/scripts/test-benchmark-api.ts
 
 ## Environment Variables
 
-Copy `.env.example` to `.env.local`. Never commit `.env.local`.
+This fork **intentionally commits `.env.local`** with the team's working API keys so the evaluator and any teammate can clone + run without re-collecting credentials. Rotate the keys after the hackathon if needed.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
@@ -266,15 +300,16 @@ Copy `.env.example` to `.env.local`. Never commit `.env.local`.
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | ✅ | Supabase anon key (public, row-level security enforced) |
 | `SUPABASE_SERVICE_ROLE_KEY` | ✅ | Supabase service role key — server-only, never expose to client |
 | `OPENROUTER_API_KEY` | ✅ | Primary LLM provider. Get from [openrouter.ai](https://openrouter.ai) |
-| `OPENAI_API_KEY` | ✅* | For `text-embedding-3-small`. Required unless `HUGGINGFACE_API_KEY` is set |
-| `HUGGINGFACE_API_KEY` | ✅* | Free embedding fallback (`all-MiniLM-L6-v2`, 384-dim). Required if no `OPENAI_API_KEY` |
+| `OPENAI_API_KEY` | placeholder | Currently **empty**. When provided, `generateEmbedding()` auto-switches from HuggingFace MiniLM (1536-dim padded) to OpenAI `text-embedding-3-small` (native 1536-dim). With OpenAI embeddings, `CONFIDENCE_THRESHOLD` below can be raised from `0.4` back to `~0.65` for higher precision. No code change needed. |
+| `HUGGINGFACE_API_KEY` | ✅ | Current embedding provider (`all-MiniLM-L6-v2`, padded to 1536-dim). |
 | `GROQ_API_KEY` | optional | LLM fallback when OpenRouter rate-limits. Recommended for reliability |
 | `LLM_PROVIDER` | optional | `openrouter` (default) or `groq` |
-| `INTERVIEW_MODEL` | optional | OpenRouter model used for interview planning and live interview turns. Defaults to `openai/gpt-4.1-mini`; set to a `:free` model to minimize paid usage |
-| `CONFIDENCE_THRESHOLD` | optional | Float 0–1, default `0.75`. Controls SME routing vs. direct answer |
-| `BENCHMARK_API_KEY` | ✅ | Secret key for benchmark evaluator authentication. Set to any strong random string |
+| `INTERVIEW_MODEL` | optional | OpenRouter model used for interview planning and live interview turns. Defaults to `openai/gpt-4.1-mini` |
+| `THOTH_PRODUCTION_MODEL` | optional | Pin a single paid OpenRouter model to bypass the free-model retry chain (rate-limit prone). Currently `openai/gpt-4o-mini` |
+| `CONFIDENCE_THRESHOLD` | optional | Float 0–1, default `0.4` for HF MiniLM embeddings. Controls SME routing vs. direct answer in `/api/v1/query` |
+| `BENCHMARK_API_KEY` | ✅ | Bearer token the evaluator uses on `/api/v1/*` |
 
-> \* At least one embedding provider (`OPENAI_API_KEY` or `HUGGINGFACE_API_KEY`) is required. If both are set, OpenAI is used and produces 1536-dim embeddings. HuggingFace produces 384-dim embeddings — **do not mix** after initial setup, as dimensions must match the `match_kb_entries` function.
+> The HuggingFace MiniLM model is 384-dim natively; `generateEmbedding()` pads to 1536 so it matches the `match_kb_entries(vector(1536))` signature in Supabase. **Do not mix** OpenAI and HuggingFace within a single deployment — re-embed all KB entries when switching.
 
 ### Interview Model Budget
 
@@ -363,12 +398,25 @@ See the [Demo Script](docs/demo-script.md) for the full step-by-step walkthrough
 
 ## Team and Ownership
 
+Upstream contributors (from `anuj-nk/ProjectThoth`):
+
 | Area | Owner | Files |
 |------|-------|-------|
 | LLM prompts, interview orchestration, synthesis | **Anuj** | `lib/claude.ts`, `api/sme/interview/`, `api/kb/approve/`, `AdminDashboard.tsx` |
 | User Q&A interface | **Iris** | `components/user/UserChat.tsx`, `lib/supabase.ts` (shared) |
 | SME onboarding UI, interview UI | **Suzy** | `components/sme/SMEOnboarding.tsx`, `app/sme/register/` |
 | Seed questions, domain knowledge | **Lewis** | `data/seed_questions/*.yaml` |
+
+Bonus-fork additions (`bonus-thoth-chick-fil-b-2`):
+
+| Area | Files |
+|------|-------|
+| Postgres `TEXT[]` boundary + retrieval helpers | `src/lib/supabase.ts` |
+| User-branch routing overhaul + multi-turn history + dual-action | `src/lib/claude.ts`, `src/app/api/query/route.ts`, `src/types/index.ts`, `src/components/user/UserChat.tsx` |
+| `/api/v1/query` routing-branch hardening | `src/app/api/v1/query/route.ts` |
+| SME synthesis fallback + Skip+Save interview UX | `src/app/api/sme/interview/route.ts`, `src/lib/interview-seeds.ts`, `src/app/sme/register/page.tsx` |
+| 3-layer T-Mobile org taxonomy (department → practice area → topic) | `supabase/migrations/006_t_mobile_practice_areas.sql`, `src/lib/taxonomy-db.ts`, `src/app/api/taxonomy/route.ts` |
+| Operational scripts | `scripts/auto-onboard.ts`, `scripts/approve-drafts.ts`, `scripts/backfill-topic-gaps.ts`, `scripts/collect-traces.ts`, `scripts/profiles.json` |
 
 ---
 
@@ -387,23 +435,26 @@ See the [Demo Script](docs/demo-script.md) for the full step-by-step walkthrough
 
 ## Test Scripts
 
-All scripts require env vars. Always prefix with `npx dotenv -e .env.local --`.
+`.env.local` is committed in this fork, so most scripts work without a `dotenv -e` prefix — Next.js + tsx pick it up automatically. Where they don't, prefix with `set -a && source ./.env.local && set +a &&`.
 
 ```bash
-# Verify environment
-npx dotenv -e .env.local -- tsx src/scripts/check-env.ts
+# End-to-end auto-onboarding for all four MEZ personas
+npm run auto-onboard
 
-# Run automated interview (LLM plays both sides, ~10-15 turns, no input needed)
-npx dotenv -e .env.local -- tsx src/scripts/test-interview-auto.ts
+# Backfill declared-topic gaps after onboarding
+npx tsx scripts/backfill-topic-gaps.ts
 
-# Synthesize KB entries from the transcript
-npx dotenv -e .env.local -- tsx src/scripts/test-synthesis.ts
+# Re-approve drafts if /api/kb/approve hiccupped during auto-onboard
+npx tsx scripts/approve-drafts.ts <sme_id>
 
-# Seed entries into Supabase with embeddings
-npx dotenv -e .env.local -- tsx src/scripts/test-seed-db.ts
+# Capture /api/v1/query traces against scripts/scenarios.json (JSONL → traces/)
+API_BASE=http://localhost:3000/api/v1 npm run collect-traces
+
+# Multi-turn-only slice
+npm run collect-traces:multi
 ```
 
-Full E2E sequence: run the four commands above in order, then `npm run dev`.
+Full E2E sequence: start the dev server (`npm run dev`), then `npm run auto-onboard`, then `npx tsx scripts/backfill-topic-gaps.ts`. The KB now has ~33 entries (19 synthesized + 14 routing fallbacks) covering all four SMEs' declared topics.
 
 ---
 
@@ -423,6 +474,6 @@ Full E2E sequence: run the four commands above in order, then `npm run dev`.
 
 ## Disclaimer and Acknowledgments
 
-**This system surfaces approved expert knowledge with attribution. It does not provide professional advice.** Answers are generated from SME-reviewed content only and must not be relied upon for immigration (CPT/OPT), academic, legal, medical, or financial decisions. Users should consult qualified professionals for any decision of consequence.
+**This system surfaces approved expert knowledge with attribution. It does not provide professional advice.** Answers are generated from SME-reviewed content only and must not be relied upon for legal, regulatory, compliance, medical, or financial decisions. Users should consult qualified professionals for any decision of consequence.
 
-Project Thoth is a proof-of-concept academic prototype developed as part of the University of Washington GIX curriculum. It is not a T-Mobile production system. Sponsored by T-Mobile as part of the GIX × T-Mobile industry partnership program.
+Project Thoth is a proof-of-concept academic prototype developed as part of the University of Washington GIX curriculum. It is not a T-Mobile production system. Sponsored by T-Mobile as part of the GIX × T-Mobile industry partnership program. The MEZ / MCC compliance scenarios used in the demo are fictional and constructed solely to exercise multi-SME routing patterns.
