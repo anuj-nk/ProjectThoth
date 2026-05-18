@@ -12,6 +12,7 @@ export interface TopicEntry {
 export interface DomainEntry {
   value: string
   label: string
-  category: string
+  category: string                  // 'department' | 'practice_area' after migration 006
+  parent_value?: string | null      // FK to parent department; null for top-level departments
   active: boolean
 }

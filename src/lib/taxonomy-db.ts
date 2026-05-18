@@ -42,9 +42,9 @@ export async function getDomainValues(): Promise<string[]> {
 export async function getActiveDomainsFromDb(category?: string): Promise<DomainEntry[]> {
   let query = supabaseAdmin
     .from('sme_domains')
-    .select('value, label, category, active')
+    .select('value, label, category, parent_value, active')
     .eq('active', true)
-    .order('category')
+    .order('parent_value', { nullsFirst: true })   // Departments (parent=null) first
     .order('label')
 
   if (category) query = query.eq('category', category)

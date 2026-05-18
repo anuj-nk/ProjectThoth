@@ -44,42 +44,10 @@ const CHANNEL_LABELS: Record<Channel, string> = {
   in_person: 'In person / by appointment',
 }
 
-const DOMAIN_CATEGORY_LABELS: Record<string, string> = {
-  telecom: 'Telecom & Network',
-  technology: 'Technology & IT',
-  business: 'Business & Strategy',
-  go_to_market: 'Sales & Marketing',
-  legal: 'Legal & Compliance',
-  hr: 'Human Resources',
-  finance: 'Finance & Accounting',
-  operations: 'Operations',
-  customer_exp: 'Customer Experience',
-  hardware: 'Hardware & Infrastructure',
-  creative: 'Brand & Creative',
-  career: 'Career & Professional Development',
-  other: 'Other',
-}
-
-const GIX_EXCLUDED_DOMAIN_VALUES = new Set([
-  'academics', 'career_services', 'facilities', 'prototyping_lab',
-  'admissions', 'it_purchasing', 'student_wellbeing',
-  'research', 'academic_support', 'student_support',
-])
-
-const TMOBILE_SUPPLEMENT_DOMAINS: DomainEntry[] = [
-  { value: 'legal', label: 'Legal', category: 'legal', active: true },
-  { value: 'compliance', label: 'Compliance', category: 'legal', active: true },
-  { value: 'regulatory_affairs', label: 'Regulatory Affairs', category: 'legal', active: true },
-  { value: 'human_resources', label: 'Human Resources', category: 'hr', active: true },
-  { value: 'talent_acquisition', label: 'Talent Acquisition', category: 'hr', active: true },
-  { value: 'network_engineering', label: 'Network Engineering', category: 'telecom', active: true },
-  { value: 'spectrum_management', label: 'Spectrum Management', category: 'telecom', active: true },
-  { value: 'customer_experience', label: 'Customer Experience', category: 'customer_exp', active: true },
-  { value: 'retail_operations', label: 'Retail Operations', category: 'operations', active: true },
-  { value: 'supply_chain', label: 'Supply Chain', category: 'operations', active: true },
-  { value: 'finance', label: 'Finance', category: 'finance', active: true },
-  { value: 'financial_planning', label: 'Financial Planning & Analysis', category: 'finance', active: true },
-]
+// After migration 006, all domain organization comes from the DB. We group by
+// parent_value: top-level entries (parent_value=null) are DEPARTMENTS, others
+// are PRACTICE AREAS that live under a department.
+// Both layers are selectable in the dropdown.
 
 export default function SMERegisterPage() {
   const router = useRouter()
@@ -151,13 +119,10 @@ export default function SMERegisterPage() {
         const rawDomains: DomainEntry[] = Array.isArray(data.domains) ? data.domains : []
         const nextTopics: TopicEntry[] = Array.isArray(data.topics) ? data.topics : []
 
-        // Filter out GIX-specific domains, then merge T-Mobile supplements
-        const filtered = rawDomains.filter(d => !GIX_EXCLUDED_DOMAIN_VALUES.has(d.value) && d.category !== 'academic')
-        const existingValues = new Set(filtered.map(d => d.value))
-        const nextDomains = [...filtered, ...TMOBILE_SUPPLEMENT_DOMAINS.filter(d => !existingValues.has(d.value))]
-
+        // After migration 006, the DB is the single source of truth for the
+        // T-Mobile org taxonomy. No hardcoded supplements / filters needed.
         setTaxonomyError('')
-        if (nextDomains.length > 0) setDomains(nextDomains)
+        if (rawDomains.length > 0) setDomains(rawDomains)
         setDomainTopics(nextTopics)
         setTopicById(prev => ({
           ...prev,
@@ -716,7 +681,7 @@ export default function SMERegisterPage() {
                   </div>
                 ))}
                 <div style={{ marginBottom: 14 }}>
-                  <div style={fieldLabelStyle}>Domain</div>
+                  <div style={fieldLabelStyle}>Practice Area</div>
                   <DomainPicker
                     domains={domains}
                     selectedValue={draft.domain}
@@ -1240,28 +1205,48 @@ function DomainPicker({
   const selectedDomain = domains.find(domain => domain.value === selectedValue)
   const normalizedQuery = query.trim().toLowerCase()
 
-  const groupedDomains = useMemo(() => {
+  // Group by parent department. Departments themselves (parent_value=null) are
+  // also selectable at the top of their group as "Whole department" options.
+  const { groupedDomains, departmentLabels, groupOrder } = useMemo(() => {
     const matches = domains.filter(domain => {
       if (!normalizedQuery) return true
-      return [
-        domain.label,
-        domain.value.replace(/_/g, ' '),
-        DOMAIN_CATEGORY_LABELS[domain.category] || domain.category,
-      ].some(text => text.toLowerCase().includes(normalizedQuery))
+      return [domain.label, domain.value.replace(/_/g, ' ')]
+        .some(text => text.toLowerCase().includes(normalizedQuery))
     })
 
-    return matches.reduce<Record<string, DomainEntry[]>>((groups, domain) => {
-      const key = domain.category || 'other'
-      groups[key] = [...(groups[key] || []), domain]
-      return groups
-    }, {})
+    // dept lookup: value -> label
+    const deptLabels: Record<string, string> = {}
+    for (const d of domains) {
+      if (!d.parent_value) deptLabels[d.value] = d.label
+    }
+    if (Object.keys(deptLabels).length === 0) deptLabels['other'] = 'Other'
+
+    // group key = parent department's value (or self for top-level dept entries)
+    const groups: Record<string, DomainEntry[]> = {}
+    for (const d of matches) {
+      const key = d.parent_value || d.value
+      if (!groups[key]) groups[key] = []
+      groups[key].push(d)
+    }
+
+    // sort entries within each group: department itself first, then practice areas alpha
+    for (const key of Object.keys(groups)) {
+      groups[key].sort((a, b) => {
+        const aIsDept = !a.parent_value ? 0 : 1
+        const bIsDept = !b.parent_value ? 0 : 1
+        if (aIsDept !== bIsDept) return aIsDept - bIsDept
+        return a.label.localeCompare(b.label)
+      })
+    }
+
+    const order = Object.keys(groups).sort((a, b) =>
+      (deptLabels[a] || a).localeCompare(deptLabels[b] || b)
+    )
+
+    return { groupedDomains: groups, departmentLabels: deptLabels, groupOrder: order }
   }, [domains, normalizedQuery])
 
-  const categoryKeys = Object.keys(groupedDomains).sort((a, b) => {
-    if (a === 'other') return 1
-    if (b === 'other') return -1
-    return (DOMAIN_CATEGORY_LABELS[a] || a).localeCompare(DOMAIN_CATEGORY_LABELS[b] || b)
-  })
+  const categoryKeys = groupOrder
 
   const selectDomain = (value: string) => {
     onChange(value)
@@ -1275,14 +1260,17 @@ function DomainPicker({
         <div>
           <div style={{ fontSize: 13, color: 'var(--text-3)', marginBottom: 2 }}>Thoth's best match</div>
           <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--text-1)' }}>
-            {selectedDomain?.label || selectedValue || 'Choose a domain'}
+            {selectedDomain?.label || selectedValue || 'Choose a practice area'}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          {selectedDomain?.category && (
+          {selectedDomain?.parent_value && (
             <span style={domainCategoryPillStyle}>
-              {DOMAIN_CATEGORY_LABELS[selectedDomain.category] || selectedDomain.category}
+              {departmentLabels[selectedDomain.parent_value] || selectedDomain.parent_value}
             </span>
+          )}
+          {selectedDomain && !selectedDomain.parent_value && (
+            <span style={domainCategoryPillStyle}>Whole department</span>
           )}
           <button type="button" onClick={() => setExpanded(open => !open)} style={domainChangeButtonStyle}>
             {expanded ? 'Done' : 'Change'}
@@ -1310,11 +1298,12 @@ function DomainPicker({
             {!loading && categoryKeys.map(category => (
               <div key={category} style={{ marginBottom: 12 }}>
                 <div style={domainGroupHeaderStyle}>
-                  {DOMAIN_CATEGORY_LABELS[category] || category.replace(/_/g, ' ')}
+                  {departmentLabels[category] || category.replace(/_/g, ' ')}
                 </div>
                 <div style={{ display: 'grid', gap: 6 }}>
                   {groupedDomains[category].map(domain => {
                     const selected = domain.value === selectedValue
+                    const isDept = !domain.parent_value
                     return (
                       <button
                         key={domain.value}
@@ -1323,7 +1312,14 @@ function DomainPicker({
                         style={selected ? domainOptionSelectedStyle : domainOptionStyle}
                         aria-pressed={selected}
                       >
-                        <span>{domain.label}</span>
+                        <span>
+                          {isDept ? `All of ${domain.label}` : domain.label}
+                          {isDept && (
+                            <span style={{ fontSize: 11, color: 'var(--text-3)', marginLeft: 6 }}>
+                              (whole department)
+                            </span>
+                          )}
+                        </span>
                         {selected && <Check size={16} aria-hidden="true" />}
                       </button>
                     )
