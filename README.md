@@ -162,7 +162,7 @@ Full justification in [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Node.js** ≥ 20 (check: `node -v`)
 - **npm** ≥ 10 or `pnpm`
 - A [Supabase](https://supabase.com) project (free tier is fine)
-- API keys: OpenRouter (required), OpenAI or HuggingFace (at least one, for embeddings)
+- API keys: OpenRouter (required; can also generate embeddings), or OpenAI/HuggingFace for alternate embedding providers
 
 ### 1. Clone and install
 
@@ -265,16 +265,17 @@ Copy `.env.example` to `.env.local`. Never commit `.env.local`.
 | `NEXT_PUBLIC_SUPABASE_URL` | ✅ | Supabase project URL (public, safe to expose) |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | ✅ | Supabase anon key (public, row-level security enforced) |
 | `SUPABASE_SERVICE_ROLE_KEY` | ✅ | Supabase service role key — server-only, never expose to client |
-| `OPENROUTER_API_KEY` | ✅ | Primary LLM provider. Get from [openrouter.ai](https://openrouter.ai) |
-| `OPENAI_API_KEY` | ✅* | For `text-embedding-3-small`. Required unless `HUGGINGFACE_API_KEY` is set |
-| `HUGGINGFACE_API_KEY` | ✅* | Free embedding fallback (`all-MiniLM-L6-v2`, 384-dim). Required if no `OPENAI_API_KEY` |
+| `OPENROUTER_API_KEY` | ✅ | Primary LLM provider. Also used for embeddings through OpenRouter when `OPENAI_API_KEY` is not set |
+| `OPENROUTER_EMBEDDING_MODEL` | optional | OpenRouter embedding model. Defaults to `openai/text-embedding-3-small` |
+| `OPENAI_API_KEY` | optional | Direct OpenAI embeddings with `text-embedding-3-small`. If set, this is preferred over OpenRouter embeddings |
+| `HUGGINGFACE_API_KEY` | optional | Free embedding fallback (`all-MiniLM-L6-v2`, padded to 1536-dim). Used only if OpenAI/OpenRouter embeddings are unavailable |
 | `GROQ_API_KEY` | optional | LLM fallback when OpenRouter rate-limits. Recommended for reliability |
 | `LLM_PROVIDER` | optional | `openrouter` (default) or `groq` |
 | `INTERVIEW_MODEL` | optional | OpenRouter model used for interview planning and live interview turns. Defaults to `openai/gpt-4.1-mini`; set to a `:free` model to minimize paid usage |
 | `CONFIDENCE_THRESHOLD` | optional | Float 0–1, default `0.75`. Controls SME routing vs. direct answer |
 | `BENCHMARK_API_KEY` | ✅ | Secret key for benchmark evaluator authentication. Set to any strong random string |
 
-> \* At least one embedding provider (`OPENAI_API_KEY` or `HUGGINGFACE_API_KEY`) is required. If both are set, OpenAI is used and produces 1536-dim embeddings. HuggingFace produces 384-dim embeddings — **do not mix** after initial setup, as dimensions must match the `match_kb_entries` function.
+Embedding provider order is direct OpenAI, then OpenRouter, then HuggingFace. The default OpenAI/OpenRouter model produces 1536-dim embeddings. HuggingFace produces 384-dim embeddings and this app pads them to 1536 for the current schema, so prefer OpenAI/OpenRouter for better retrieval quality.
 
 ### Interview Model Budget
 

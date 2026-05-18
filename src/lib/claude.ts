@@ -21,6 +21,7 @@ const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY!
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 const GROQ_API_KEY = process.env.GROQ_API_KEY
 const GROQ_BASE_URL = 'https://api.groq.com/openai/v1'
+const OPENROUTER_EMBEDDING_MODEL = process.env.OPENROUTER_EMBEDDING_MODEL || 'openai/text-embedding-3-small'
 
 // OpenRouter free models — tried in order
 const FREE_MODELS = [
@@ -626,11 +627,34 @@ export async function generateEmbedding(text: string): Promise<number[]> {
     return response.data[0].embedding
   }
 
+  if (process.env.OPENROUTER_API_KEY) {
+    return generateEmbeddingOpenRouter(text)
+  }
+
   if (process.env.HUGGINGFACE_API_KEY) {
     return generateEmbeddingHuggingFace(text)
   }
 
-  throw new Error('No embedding provider. Add OPENAI_API_KEY or HUGGINGFACE_API_KEY to .env.local')
+  throw new Error('No embedding provider. Add OPENAI_API_KEY, OPENROUTER_API_KEY, or HUGGINGFACE_API_KEY to .env.local')
+}
+
+async function generateEmbeddingOpenRouter(text: string): Promise<number[]> {
+  const { OpenAI } = await import('openai')
+  const openrouter = new OpenAI({
+    apiKey: process.env.OPENROUTER_API_KEY,
+    baseURL: OPENROUTER_BASE_URL,
+    defaultHeaders: {
+      'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
+      'X-Title': 'Project Thoth'
+    }
+  })
+
+  const response = await openrouter.embeddings.create({
+    model: OPENROUTER_EMBEDDING_MODEL,
+    input: text
+  })
+
+  return response.data[0].embedding
 }
 
 async function generateEmbeddingHuggingFace(text: string): Promise<number[]> {
