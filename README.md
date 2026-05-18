@@ -1,6 +1,6 @@
 # Project Thoth
 
-**Project Thoth** is an AI-powered knowledge management platform built as a proof-of-concept for T-Mobile in partnership with the University of Washington Global Innovation Exchange (GIX). The system captures expert knowledge through structured LLM-driven interviews, organizes it in a two-tier reviewed repository (SME approve → Admin publish), and answers user questions via retrieval-augmented generation — routing to the right human expert when confidence is too low. The demo domain is GIX: faculty, staff, and career advisors serve as SMEs; students are end users. The platform is designed to show that an AI agent can serve as a living knowledge system, keeping expertise discoverable and attributed long after any single conversation ends.
+**Project Thoth** is an AI-powered knowledge management platform built as a proof-of-concept for T-Mobile in partnership with the University of Washington Global Innovation Exchange (GIX). The system captures expert knowledge through structured LLM-driven interviews, organizes it in a two-tier reviewed repository (SME approve → Admin publish), and answers user questions via retrieval-augmented generation — routing to the right human expert when confidence is too low. The platform ships with a Claude-style chat landing page: new employees ask questions directly, SMEs contribute expertise through a guided onboarding flow, and admins manage the knowledge base through a protected dashboard.
 
 > **Disclaimer:** This system surfaces approved expert knowledge with attribution. It does not provide professional advice. All answers are grounded in SME-approved content only; users should consult qualified professionals for decisions that affect their academic, immigration, or career status.
 
@@ -197,6 +197,19 @@ Or paste the contents of each `.sql` file directly into the SQL Editor. This cre
 
 Enable the **pgvector** extension in Supabase: Dashboard → Database → Extensions → `vector`.
 
+Then run this additional migration to enable SME account authentication:
+
+```sql
+CREATE TABLE sme_credentials (
+  email TEXT PRIMARY KEY,
+  password TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE sme_credentials ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "service_role_only" ON sme_credentials
+  USING (false) WITH CHECK (false);
+```
+
 ### 4. Seed demo data (optional but recommended for demo)
 
 ```bash
@@ -219,9 +232,9 @@ npm run dev
 Open [http://localhost:3000](http://localhost:3000). You should see the Project Thoth landing page.
 
 **Verify it works:**
-1. Click "I'm here to learn" → ask "When should I start my CPT application?" → expect a cited answer
-2. Click "I'm here to contribute" → enter a registered SME email → expect the interview flow
-3. Click "Admin Login" → expect the approval queue
+1. Type a question in the landing chat box → expect a cited answer or SME redirect
+2. Click **"Enter as SME"** (top-right) → Sign Up with email + password → complete the registration flow → Sign In → expect the SME dashboard
+3. Click **"Admin →"** in the nav → enter `admin@thoth.com` / `thothadmin` → expect the approval queue
 
 ### 6. Run the benchmark API locally
 
@@ -293,17 +306,23 @@ To limit spend:
 project-thoth/
 ├── src/
 │   ├── app/
-│   │   ├── page.tsx                  # Landing page + role selector
-│   │   ├── sme/register/page.tsx     # 8-screen SME onboarding UI (Suzy)
+│   │   ├── page.tsx                  # Landing (chat input) + User/SME/Admin app shell
+│   │   ├── sme/
+│   │   │   ├── login/page.tsx        # SME Sign In / Sign Up page
+│   │   │   └── register/page.tsx     # 8-screen SME onboarding UI (Suzy)
 │   │   └── api/
 │   │       ├── sme/
+│   │       │   ├── auth/route.ts     # SME account sign-up / sign-in
 │   │       │   ├── onboard/route.ts  # Profile extraction from free text
 │   │       │   ├── interview/route.ts# Interview orchestrator (start/turn/synthesize)
+│   │       │   ├── parse-resume/route.ts # PDF/TXT extraction for profile input
 │   │       │   └── upload/route.ts   # Material upload → Supabase Storage
 │   │       ├── kb/
 │   │       │   └── approve/route.ts  # Two-tier approval + embedding generation
 │   │       ├── query/route.ts        # User Q&A, clarification, routing
-│   │       ├── admin/queue/route.ts  # Knowledge Gaps inbox actions
+│   │       ├── admin/
+│   │       │   ├── auth/route.ts     # Admin credential check (hardcoded for PoC)
+│   │       │   └── queue/route.ts    # Knowledge Gaps inbox actions
 │   │       └── v1/                   # Standardized benchmark API (all 8 capabilities)
 │   ├── components/
 │   │   ├── user/UserChat.tsx         # User Q&A interface (Iris)
@@ -334,9 +353,9 @@ Three personas, three entry points — all from [http://localhost:3000](http://l
 
 | Persona | Entry | What to show |
 |---------|-------|-------------|
-| **SME** | Click "I'm here to contribute" → enter SME email | Profile onboarding → AI interview → material upload → synthesis preview → approve entries |
-| **Student / User** | Click "I'm here to learn" | Ask a CPT question → cited KB answer; ask an unknown question → SME redirect card |
-| **Admin** | Click "Admin Login →" in nav | Review pending entries queue → publish (triggers embedding) → reject |
+| **New employee / User** | Type a question in the landing chat box | Cited KB answer with sources; unknown question → SME redirect card |
+| **SME** | Click **"Enter as SME"** (top-right) → `/sme/login` | Sign Up → registration wizard (paste bio / upload resume → AI profile extraction → review → interview → synthesize) → Sign In → SME dashboard (review drafts, start new interview) |
+| **Admin** | Click **"Admin →"** in nav → enter credentials | `admin@thoth.com` / `thothadmin` → approval queue → publish entry (triggers embedding) or reject |
 
 See the [Demo Script](docs/demo-script.md) for the full step-by-step walkthrough of all 8 capabilities in sequence.
 
