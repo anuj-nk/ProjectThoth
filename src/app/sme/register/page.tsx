@@ -45,17 +45,41 @@ const CHANNEL_LABELS: Record<Channel, string> = {
 }
 
 const DOMAIN_CATEGORY_LABELS: Record<string, string> = {
-  academic: 'Academic & student support',
-  career: 'Career & professional development',
-  business: 'Business & strategy',
-  go_to_market: 'Go-to-market',
-  technology: 'Technology',
-  telecom: 'Telecom',
-  hardware: 'Hardware & physical spaces',
-  health_social: 'Health & social impact',
-  creative: 'Creative & media',
+  telecom: 'Telecom & Network',
+  technology: 'Technology & IT',
+  business: 'Business & Strategy',
+  go_to_market: 'Sales & Marketing',
+  legal: 'Legal & Compliance',
+  hr: 'Human Resources',
+  finance: 'Finance & Accounting',
+  operations: 'Operations',
+  customer_exp: 'Customer Experience',
+  hardware: 'Hardware & Infrastructure',
+  creative: 'Brand & Creative',
+  career: 'Career & Professional Development',
   other: 'Other',
 }
+
+const GIX_EXCLUDED_DOMAIN_VALUES = new Set([
+  'academics', 'career_services', 'facilities', 'prototyping_lab',
+  'admissions', 'it_purchasing', 'student_wellbeing',
+  'research', 'academic_support', 'student_support',
+])
+
+const TMOBILE_SUPPLEMENT_DOMAINS: DomainEntry[] = [
+  { value: 'legal', label: 'Legal', category: 'legal', active: true },
+  { value: 'compliance', label: 'Compliance', category: 'legal', active: true },
+  { value: 'regulatory_affairs', label: 'Regulatory Affairs', category: 'legal', active: true },
+  { value: 'human_resources', label: 'Human Resources', category: 'hr', active: true },
+  { value: 'talent_acquisition', label: 'Talent Acquisition', category: 'hr', active: true },
+  { value: 'network_engineering', label: 'Network Engineering', category: 'telecom', active: true },
+  { value: 'spectrum_management', label: 'Spectrum Management', category: 'telecom', active: true },
+  { value: 'customer_experience', label: 'Customer Experience', category: 'customer_exp', active: true },
+  { value: 'retail_operations', label: 'Retail Operations', category: 'operations', active: true },
+  { value: 'supply_chain', label: 'Supply Chain', category: 'operations', active: true },
+  { value: 'finance', label: 'Finance', category: 'finance', active: true },
+  { value: 'financial_planning', label: 'Financial Planning & Analysis', category: 'finance', active: true },
+]
 
 export default function SMERegisterPage() {
   const router = useRouter()
@@ -89,6 +113,13 @@ export default function SMERegisterPage() {
 
   const [uploadedDocs, setUploadedDocs] = useState<{ doc_id: string; file_name: string; url: string }[]>([])
   const [uploadingFile, setUploadingFile] = useState(false)
+  const [linkInput, setLinkInput] = useState('')
+  const [step2UploadState, setStep2UploadState] = useState<'idle' | 'parsing' | 'error'>('idle')
+  const [step2UploadError, setStep2UploadError] = useState('')
+  const [customTopicInput, setCustomTopicInput] = useState('')
+  const [customTopics, setCustomTopics] = useState<string[]>([])
+  const [profileErrors, setProfileErrors] = useState<Record<string, string>>({})
+  const [routingError, setRoutingError] = useState(false)
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
@@ -117,8 +148,13 @@ export default function SMERegisterPage() {
       .then(data => {
         if (!active) return
         if (data.error) throw new Error(data.error)
-        const nextDomains: DomainEntry[] = Array.isArray(data.domains) ? data.domains : []
+        const rawDomains: DomainEntry[] = Array.isArray(data.domains) ? data.domains : []
         const nextTopics: TopicEntry[] = Array.isArray(data.topics) ? data.topics : []
+
+        // Filter out GIX-specific domains, then merge T-Mobile supplements
+        const filtered = rawDomains.filter(d => !GIX_EXCLUDED_DOMAIN_VALUES.has(d.value) && d.category !== 'academic')
+        const existingValues = new Set(filtered.map(d => d.value))
+        const nextDomains = [...filtered, ...TMOBILE_SUPPLEMENT_DOMAINS.filter(d => !existingValues.has(d.value))]
 
         setTaxonomyError('')
         if (nextDomains.length > 0) setDomains(nextDomains)
@@ -329,6 +365,35 @@ export default function SMERegisterPage() {
     }
   }
 
+  // ── Step 2: append a link or supplemental file to rawInput ──────────────
+
+  const addLink = () => {
+    const url = linkInput.trim()
+    if (!url) return
+    setRawInput(prev => prev ? `${prev}\n${url}` : url)
+    setLinkInput('')
+  }
+
+  const handleStep2FileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    e.target.value = ''
+    setStep2UploadState('parsing')
+    setStep2UploadError('')
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const res = await fetch('/api/sme/parse-resume', { method: 'POST', body: formData })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Parse failed')
+      setRawInput(prev => prev ? `${prev}\n\n${data.text}` : data.text)
+      setStep2UploadState('idle')
+    } catch (err: any) {
+      setStep2UploadError(err.message || 'Could not read file')
+      setStep2UploadState('error')
+    }
+  }
+
   // ── File upload during interview ───────────────────────────────────────
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -404,6 +469,16 @@ export default function SMERegisterPage() {
       topics: d.topics.includes(id) ? d.topics.filter(t => t !== id) : [...d.topics, id]
     }))
 
+  const addCustomTopic = () => {
+    const trimmed = customTopicInput.trim()
+    if (!trimmed || customTopics.includes(trimmed)) return
+    setCustomTopics(prev => [...prev, trimmed])
+    setCustomTopicInput('')
+  }
+
+  const removeCustomTopic = (label: string) =>
+    setCustomTopics(prev => prev.filter(t => t !== label))
+
   const toggleExclusion = (id: string) =>
     setDraft(d => ({
       ...d,
@@ -412,6 +487,7 @@ export default function SMERegisterPage() {
 
   const addChannel = (ch: Channel) => {
     if (draft.routing_preferences.some(r => r.channel === ch)) return
+    setRoutingError(false)
     setDraft(d => ({
       ...d,
       routing_preferences: [...d.routing_preferences, { channel: ch, priority: d.routing_preferences.length + 1 }]
@@ -444,18 +520,50 @@ export default function SMERegisterPage() {
   return (
     <div style={{ fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", background: '#F6F6F6', minHeight: '100vh', color: 'var(--text-1)', lineHeight: 1.5 }}>
 
-      {/* ── Header ── */}
+      {/* ── Top navbar (matches main app shell) ── */}
+      <header style={{
+        position: 'sticky', top: 0, zIndex: 40, height: 64,
+        background: 'rgba(255,255,255,0.85)', backdropFilter: 'blur(12px)',
+        WebkitBackdropFilter: 'blur(12px)',
+        borderBottom: '1px solid var(--border)',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        padding: '0 24px',
+      }}>
+        <button
+          onClick={() => router.push('/')}
+          style={{
+            background: 'none', border: 'none', padding: 0, cursor: 'pointer',
+            display: 'flex', alignItems: 'center', gap: 10,
+            opacity: 1, transition: 'opacity 0.15s',
+          }}
+          onMouseEnter={e => (e.currentTarget as HTMLButtonElement).style.opacity = '0.7'}
+          onMouseLeave={e => (e.currentTarget as HTMLButtonElement).style.opacity = '1'}
+        >
+          <div style={{
+            width: 32, height: 32, background: 'var(--tm-magenta)', borderRadius: 8,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
+          }}>
+            <span style={{ color: 'white', fontWeight: 900, fontSize: 14, lineHeight: 1 }}>T</span>
+          </div>
+          <span style={{ fontWeight: 700, fontSize: 18, letterSpacing: -0.3, color: 'var(--text-1)' }}>Project Thoth</span>
+        </button>
+      </header>
+
+      {/* ── Register header ── */}
       <div style={{ maxWidth: 760, margin: '0 auto', padding: '20px 20px 0' }}>
         <div style={{ marginBottom: 14, paddingBottom: 14, borderBottom: '1px solid var(--border)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
-                <span style={{ fontSize: 26, fontWeight: 600, letterSpacing: -0.5 }}>Thoth</span>
-                <span style={{ fontSize: 14, color: 'var(--text-2)', textTransform: 'uppercase', letterSpacing: 1 }}>
-                  A <strong style={{ color: 'var(--tm-magenta)' }}>T-Mobile</strong> × GIX project
-                </span>
-              </div>
-            </div>
+            <button
+              onClick={() => router.push('/')}
+              style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', display: 'flex', alignItems: 'baseline', gap: 10, opacity: 1, transition: 'opacity 0.15s' }}
+              onMouseEnter={e => (e.currentTarget as HTMLButtonElement).style.opacity = '0.7'}
+              onMouseLeave={e => (e.currentTarget as HTMLButtonElement).style.opacity = '1'}
+            >
+              <span style={{ fontSize: 26, fontWeight: 600, letterSpacing: -0.5 }}>Thoth</span>
+              <span style={{ fontSize: 14, color: 'var(--text-2)', textTransform: 'uppercase', letterSpacing: 1 }}>
+                A <strong style={{ color: 'var(--tm-magenta)' }}>T-Mobile</strong> × GIX project
+              </span>
+            </button>
             <div style={{ fontSize: 14, color: 'var(--text-2)', display: 'flex', alignItems: 'center', gap: 6 }}>
               <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--success)', display: 'inline-block' }} />
               {screen === 'done' ? 'All done!' : 'Auto-saving'}
@@ -473,10 +581,9 @@ export default function SMERegisterPage() {
         {/* Screen 1: Paste */}
         {screen === 'paste' && (
           <Card>
-            <StageLabel>Step 1 · Tell me about yourself</StageLabel>
+            <StageLabel>Step 1 · Tell Thoth about yourself</StageLabel>
             <h1 style={h1Style}>Welcome to Thoth</h1>
-            <p style={subtitleStyle}>I'll help you share your knowledge without filling out a 20-field form. Paste anything that describes your role and I'll figure out the rest.</p>
-            <h2 style={h2Style}>What can I paste?</h2>
+            <p style={subtitleStyle}>Thoth will help you share your knowledge without filling out a 20-field form. Paste anything that describes your role and Thoth will figure out the rest.</p>
             <div style={hintBoxStyle}>
               <div style={{ fontSize: 15, color: 'var(--text-2)' }}>
                 <div style={{ padding: '2px 0' }}>• A link to your profile page or LinkedIn</div>
@@ -485,12 +592,42 @@ export default function SMERegisterPage() {
               </div>
             </div>
             <textarea
-              rows={4}
+              rows={5}
               value={rawInput}
               onChange={e => setRawInput(e.target.value)}
               placeholder="Paste a profile link, bio, email signature, or role description..."
               style={textareaStyle}
             />
+            {/* Add link */}
+            <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+              <input
+                value={linkInput}
+                onChange={e => setLinkInput(e.target.value)}
+                onKeyDown={e => e.key === 'Enter' && addLink()}
+                placeholder="Paste a link to add…"
+                style={{ ...inputStyle, flex: 1, fontSize: 14 }}
+              />
+              <button
+                onClick={addLink}
+                disabled={!linkInput.trim()}
+                style={linkInput.trim()
+                  ? { ...btnTertiary, padding: '8px 14px', fontSize: 14, flexShrink: 0 }
+                  : { ...btnDisabled, padding: '8px 14px', fontSize: 14, flexShrink: 0 }}
+              >+ Link</button>
+            </div>
+            {/* Attach file */}
+            <label style={{
+              display: 'flex', alignItems: 'center', gap: 8, marginTop: 8,
+              border: '1px dashed var(--border-strong)', borderRadius: 8,
+              padding: '8px 14px', cursor: step2UploadState === 'parsing' ? 'wait' : 'pointer',
+              background: 'white', fontSize: 14, color: 'var(--text-2)',
+            }}>
+              <input type="file" accept=".pdf,.txt,.md" style={{ display: 'none' }} onChange={handleStep2FileUpload} disabled={step2UploadState === 'parsing'} />
+              {step2UploadState === 'parsing' ? '⏳ Reading file…' : '📎 Attach a file (PDF or TXT)'}
+            </label>
+            {step2UploadState === 'error' && (
+              <div style={{ ...errorStyle, marginTop: 6, padding: '8px 12px', fontSize: 13 }}>{step2UploadError}</div>
+            )}
             {extractError && <div style={errorStyle}>{extractError}</div>}
             <BtnRow>
               <button onClick={() => router.push('/')} style={btnTertiary}>Cancel</button>
@@ -515,19 +652,55 @@ export default function SMERegisterPage() {
         {/* Screen 3: Profile review */}
         {screen === 'profile_review' && (
           <Card>
-            <StageLabel>Step 2 · Review what I found</StageLabel>
-            <h1 style={h1Style}>Here's what I found</h1>
-            <p style={subtitleStyle}>Review and correct anything I got wrong. Use the topic list to add or remove areas you own.</p>
+            <StageLabel>Step 2 · Review what Thoth found</StageLabel>
+            <h1 style={h1Style}>Here's what Thoth found</h1>
+            <p style={subtitleStyle}>Review and correct anything Thoth got wrong. Use the topic list to add or remove areas you own.</p>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-              {/* Source */}
+              {/* Source — editable */}
               <div>
-                <div style={colLabelStyle}>What you gave me</div>
-                <div style={sourceBoxStyle}>{rawInput}</div>
+                <div style={colLabelStyle}>What you gave Thoth</div>
+                <textarea
+                  rows={6}
+                  value={rawInput}
+                  onChange={e => setRawInput(e.target.value)}
+                  placeholder="Edit or add more context here…"
+                  style={{ ...textareaStyle, fontSize: 14, fontFamily: "'SF Mono', Monaco, monospace", resize: 'vertical' }}
+                />
+                {/* Add link */}
+                <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                  <input
+                    value={linkInput}
+                    onChange={e => setLinkInput(e.target.value)}
+                    onKeyDown={e => e.key === 'Enter' && addLink()}
+                    placeholder="Paste a link to add…"
+                    style={{ ...inputStyle, flex: 1, fontSize: 14 }}
+                  />
+                  <button
+                    onClick={addLink}
+                    disabled={!linkInput.trim()}
+                    style={linkInput.trim()
+                      ? { ...btnTertiary, padding: '8px 14px', fontSize: 14, flexShrink: 0 }
+                      : { ...btnDisabled, padding: '8px 14px', fontSize: 14, flexShrink: 0 }}
+                  >+ Link</button>
+                </div>
+                {/* Add file */}
+                <label style={{
+                  display: 'flex', alignItems: 'center', gap: 8, marginTop: 8,
+                  border: '1px dashed var(--border-strong)', borderRadius: 8,
+                  padding: '8px 14px', cursor: step2UploadState === 'parsing' ? 'wait' : 'pointer',
+                  background: 'white', fontSize: 14, color: 'var(--text-2)',
+                }}>
+                  <input type="file" accept=".pdf,.txt,.md" style={{ display: 'none' }} onChange={handleStep2FileUpload} disabled={step2UploadState === 'parsing'} />
+                  {step2UploadState === 'parsing' ? '⏳ Reading file…' : '📎 Attach a file (PDF or TXT)'}
+                </label>
+                {step2UploadState === 'error' && (
+                  <div style={{ ...errorStyle, marginTop: 6, padding: '8px 12px', fontSize: 13 }}>{step2UploadError}</div>
+                )}
               </div>
               {/* Extracted */}
               <div>
-                <div style={colLabelStyle}>What I extracted</div>
+                <div style={colLabelStyle}>What Thoth extracted</div>
                 {([
                   ['Name', 'full_name'],
                   ['Email', 'email'],
@@ -561,7 +734,7 @@ export default function SMERegisterPage() {
 
             {/* Topics */}
             <div style={{ marginTop: 20 }}>
-              <div style={fieldLabelStyle}>Topics you cover <span style={{ color: 'var(--text-3)', fontWeight: 400 }}>(click to toggle)</span></div>
+              <div style={fieldLabelStyle}>Topics you cover <span style={{ color: 'var(--text-3)', fontWeight: 400 }}>(click to set primary topics)</span></div>
               {unmatchedTopics.length > 0 && (
                 <div style={{ ...warningBoxStyle, marginBottom: 10 }}>
                   Couldn't match to taxonomy: <strong>{unmatchedTopics.join(', ')}</strong>. Select the closest topics below or they'll go to the admin queue.
@@ -579,17 +752,72 @@ export default function SMERegisterPage() {
                     {draft.topics.includes(t.id) ? '★' : '☆'} {t.display}
                   </span>
                 ))}
-                {!taxonomyLoading && domainTopics.length === 0 && (
+                {customTopics.map(label => (
+                  <span key={label} style={{ ...chipPrimaryStyle, background: 'var(--tm-magenta)' }}>
+                    ★ {label}
+                    <button
+                      onClick={() => removeCustomTopic(label)}
+                      style={{ marginLeft: 4, background: 'none', border: 'none', color: 'white', cursor: 'pointer', fontSize: 13, padding: 0, lineHeight: 1 }}
+                    >×</button>
+                  </span>
+                ))}
+                {!taxonomyLoading && domainTopics.length === 0 && customTopics.length === 0 && (
                   <span style={{ color: 'var(--text-3)', fontSize: 14, margin: '3px 4px' }}>
-                    No seeded topics yet for {selectedDomainLabel}. Unmatched topics will be queued for admin review.
+                    No seeded topics yet for {selectedDomainLabel}. Add your topics below or they'll be queued for admin review.
                   </span>
                 )}
               </div>
+              {/* Custom topic input */}
+              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                <input
+                  value={customTopicInput}
+                  onChange={e => setCustomTopicInput(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && addCustomTopic()}
+                  placeholder="Add a custom topic..."
+                  style={{ ...inputStyle, flex: 1, fontSize: 14 }}
+                />
+                <button
+                  onClick={addCustomTopic}
+                  disabled={!customTopicInput.trim()}
+                  style={customTopicInput.trim() ? { ...btnTertiary, padding: '8px 16px', fontSize: 14, flexShrink: 0 } : { ...btnDisabled, padding: '8px 16px', fontSize: 14, flexShrink: 0 }}
+                >
+                  + Add
+                </button>
+              </div>
+              {profileErrors.topics && (
+                <div style={{ ...errorStyle, marginTop: 8 }}>{profileErrors.topics}</div>
+              )}
             </div>
+
+            {/* Field validation errors */}
+            {(profileErrors.full_name || profileErrors.email || profileErrors.title || profileErrors.domain) && (
+              <div style={{ ...errorStyle, marginTop: 16 }}>
+                Please fill in: {[
+                  profileErrors.full_name && 'Name',
+                  profileErrors.email && 'Email',
+                  profileErrors.title && 'Title / Role',
+                  profileErrors.domain && 'Domain',
+                ].filter(Boolean).join(', ')}
+              </div>
+            )}
 
             <BtnRow>
               <button onClick={() => setScreen('paste')} style={btnTertiary}>← Back</button>
-              <button onClick={() => setScreen('boundaries')} style={btnPrimary}>Looks good →</button>
+              <button
+                onClick={() => {
+                  const errors: Record<string, string> = {}
+                  if (!draft.full_name.trim()) errors.full_name = 'Required'
+                  if (!draft.email.trim()) errors.email = 'Required'
+                  if (!draft.title.trim()) errors.title = 'Required'
+                  if (!draft.domain) errors.domain = 'Required'
+                  if (draft.topics.length === 0 && customTopics.length === 0) errors.topics = 'Please select or add at least one topic you cover.'
+                  setProfileErrors(errors)
+                  if (Object.keys(errors).length === 0) setScreen('boundaries')
+                }}
+                style={btnPrimary}
+              >
+                Looks good →
+              </button>
             </BtnRow>
           </Card>
         )}
@@ -660,16 +888,25 @@ export default function SMERegisterPage() {
               </div>
             )}
             {draft.routing_preferences.length === 0 && (
-              <div style={{ color: 'var(--text-3)', fontSize: 15, padding: '12px 0' }}>No channels added yet.</div>
+              <div style={{
+                fontSize: 15, padding: '12px 14px', borderRadius: 8,
+                color: routingError ? 'var(--danger)' : 'var(--text-3)',
+                background: routingError ? 'var(--danger-bg)' : 'transparent',
+                border: routingError ? '1px solid #F7C1C1' : 'none',
+              }}>
+                {routingError ? 'Please add at least one contact channel before continuing.' : 'No channels added yet.'}
+              </div>
             )}
 
             {extractError && <div style={errorStyle}>{extractError}</div>}
             <BtnRow>
               <button onClick={() => setScreen('profile_review')} style={btnTertiary}>← Back</button>
               <button
-                onClick={handleStartInterview}
-                disabled={!draft.full_name || !draft.email}
-                style={draft.full_name && draft.email ? btnPrimary : btnDisabled}
+                onClick={() => {
+                  if (draft.routing_preferences.length === 0) { setRoutingError(true); return }
+                  handleStartInterview()
+                }}
+                style={btnPrimary}
               >
                 Save &amp; Start Interview →
               </button>
@@ -683,7 +920,7 @@ export default function SMERegisterPage() {
             <div style={{ padding: '24px 28px 16px' }}>
               <StageLabel>Step 4 · Knowledge interview</StageLabel>
               <h1 style={{ ...h1Style, marginBottom: 4 }}>Let's talk about your work</h1>
-              <p style={subtitleStyle}>Answer naturally. I'll ask structured follow-ups. When I'm done, click "Synthesize".</p>
+              <p style={subtitleStyle}>Answer naturally. Thoth will ask structured follow-ups. When Thoth is done, click "Synthesize".</p>
               <div style={{ padding: '10px 14px', background: 'var(--beige)', borderRadius: 8, marginBottom: 14, fontSize: 14, color: 'var(--text-2)' }}>
                 <span style={{ fontWeight: 500, color: 'var(--text-1)' }}>{messages.filter(m => m.role === 'assistant').length}</span> questions asked
               </div>
@@ -793,13 +1030,13 @@ export default function SMERegisterPage() {
               <BtnRow>
                 {interviewDone ? (
                   <>
-                    <button onClick={sendMessage} disabled={chatLoading || voiceState === 'transcribing' || !chatInput.trim()} style={!chatLoading && voiceState !== 'transcribing' && chatInput.trim() ? btnPrimary : btnDisabled}>Send</button>
-                    <button onClick={handleSynthesize} style={{ ...btnSuccess, marginLeft: 'auto' }}>Synthesize my knowledge →</button>
+                    <button onClick={handleSynthesize} style={btnSuccess}>Synthesize my knowledge →</button>
+                    <button onClick={sendMessage} disabled={chatLoading || voiceState === 'transcribing' || !chatInput.trim()} style={{ ...(!chatLoading && voiceState !== 'transcribing' && chatInput.trim() ? btnPrimary : btnDisabled), marginLeft: 'auto' }}>Send</button>
                   </>
                 ) : (
                   <>
-                    <button onClick={sendMessage} disabled={chatLoading || voiceState === 'transcribing' || !chatInput.trim()} style={!chatLoading && voiceState !== 'transcribing' && chatInput.trim() ? btnPrimary : btnDisabled}>Send</button>
-                    <button onClick={handleSynthesize} style={{ ...btnTertiary, marginLeft: 'auto', fontSize: 12 }}>End interview early</button>
+                    <button onClick={handleSynthesize} style={{ ...btnTertiary, fontSize: 12 }}>End interview early</button>
+                    <button onClick={sendMessage} disabled={chatLoading || voiceState === 'transcribing' || !chatInput.trim()} style={{ ...(!chatLoading && voiceState !== 'transcribing' && chatInput.trim() ? btnPrimary : btnDisabled), marginLeft: 'auto' }}>Send</button>
                   </>
                 )}
               </BtnRow>
@@ -823,9 +1060,9 @@ export default function SMERegisterPage() {
           <>
             <Card style={{ marginBottom: 12 }}>
               <StageLabel>Step 5 · Review &amp; approve</StageLabel>
-              <h1 style={h1Style}>Here's what I learned from you</h1>
+              <h1 style={h1Style}>Here's what Thoth learned from you</h1>
               <p style={subtitleStyle}>
-                I've turned our conversation into {entryStates.length} knowledge entries. Approve, edit, or reject each one. Editing reverts an entry to pending.
+                Thoth has turned your conversation into {entryStates.length} knowledge entries. Approve, edit, or reject each one. Editing reverts an entry to pending.
               </p>
             </Card>
 
@@ -890,7 +1127,7 @@ export default function SMERegisterPage() {
               </ul>
             </div>
             <BtnRow style={{ justifyContent: 'center' }}>
-              <button onClick={() => router.push('/')} style={btnPrimary}>Back to home</button>
+              <button onClick={() => router.push('/sme/login?registered=1')} style={btnPrimary}>Sign in to your dashboard</button>
             </BtnRow>
           </Card>
         )}
@@ -1187,7 +1424,6 @@ const textareaStyle: React.CSSProperties = { width: '100%', padding: '13px 15px'
 const inputStyle: React.CSSProperties = { width: '100%', padding: '11px 14px', border: '1px solid var(--border)', borderRadius: 8, fontFamily: 'inherit', fontSize: 16, background: 'white', color: 'var(--text-1)', boxSizing: 'border-box' }
 const colLabelStyle: React.CSSProperties = { fontSize: 14, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-3)', marginBottom: 8, fontWeight: 600 }
 const fieldLabelStyle: React.CSSProperties = { fontSize: 14, fontWeight: 500, color: 'var(--text-1)', marginBottom: 6 }
-const sourceBoxStyle: React.CSSProperties = { background: 'var(--beige)', padding: 16, borderRadius: 10, fontSize: 15, color: 'var(--text-1)', whiteSpace: 'pre-wrap', fontFamily: "'SF Mono', Monaco, monospace", lineHeight: 1.6, minHeight: 120 }
 const domainPickerStyle: React.CSSProperties = { border: '1px solid var(--border)', borderRadius: 12, background: 'white', overflow: 'hidden' }
 const domainSelectedStyle: React.CSSProperties = { display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', padding: '12px 14px', background: 'var(--beige)', borderBottom: '1px solid var(--border)' }
 const domainCategoryPillStyle: React.CSSProperties = { flexShrink: 0, padding: '4px 9px', borderRadius: 999, background: 'white', border: '1px solid var(--border)', color: 'var(--text-2)', fontSize: 12, fontWeight: 600 }

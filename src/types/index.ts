@@ -181,4 +181,5 @@ export interface AppSession {
   role: AppRole
   sme_profile?: SMEProfile
   session_id: string
+  initialMessage?: string
 }

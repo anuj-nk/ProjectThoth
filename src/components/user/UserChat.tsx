@@ -5,7 +5,7 @@ import { Sparkles } from 'lucide-react'
 import type { ChatMessage, QueryResult, SMEProfile } from '@/types'
 import { v4 as uuidv4 } from 'uuid'
 
-export default function UserChat({ sessionId }: { sessionId: string }) {
+export default function UserChat({ sessionId, initialMessage }: { sessionId: string; initialMessage?: string }) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: uuidv4(),
@@ -17,30 +17,38 @@ export default function UserChat({ sessionId }: { sessionId: string }) {
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const didAutoSend = useRef(false)
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  const sendMessage = async () => {
-    if (!input.trim() || loading) return
+  useEffect(() => {
+    if (initialMessage && !didAutoSend.current) {
+      didAutoSend.current = true
+      sendMessageText(initialMessage)
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const sendMessageText = async (text: string) => {
+    if (!text.trim() || loading) return
 
     const userMsg: ChatMessage = {
       id: uuidv4(),
       role: 'user',
-      content: input,
+      content: text,
       timestamp: new Date().toISOString()
     }
 
     setMessages(prev => [...prev, userMsg])
-    setInput('')
     setLoading(true)
 
     try {
       const res = await fetch('/api/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: input, session_id: sessionId })
+        body: JSON.stringify({ question: text, session_id: sessionId })
       })
 
       const data = await res.json()
@@ -72,10 +80,16 @@ export default function UserChat({ sessionId }: { sessionId: string }) {
     }
   }
 
+  const sendMessage = () => {
+    if (!input.trim()) return
+    sendMessageText(input)
+    setInput('')
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 64px)' }}>
       {/* Messages */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '28px 20px', background: '#F6F6F6' }}>
+      <div style={{ flex: 1, overflowY: 'auto', padding: '28px 20px', background: 'white' }}>
         <div style={{ maxWidth: 680, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
           {messages.map(msg => (
             <MessageBubble key={msg.id} message={msg} />
@@ -182,7 +196,8 @@ function MessageBubble({ message }: { message: ChatMessage }) {
                 borderRadius: '20px 20px 4px 20px',
               }
             : {
-                background: '#F3F3F3',
+                background: '#F7F7F7',
+                border: '1px solid #EBEBEB',
                 color: '#191919',
                 borderRadius: '20px 20px 20px 4px',
               }
@@ -202,21 +217,17 @@ function MessageBubble({ message }: { message: ChatMessage }) {
                   style={{
                     display: 'flex',
                     alignItems: 'center',
-                    justifyContent: 'space-between',
+                    gap: 8,
                     background: 'white',
                     border: '1px solid var(--border)',
                     borderRadius: 16,
                     padding: '10px 14px',
-                    cursor: 'default',
-                    transition: 'border-color 0.15s'
                   }}
-                  onMouseEnter={e => (e.currentTarget as HTMLDivElement).style.borderColor = 'var(--tm-magenta)'}
-                  onMouseLeave={e => (e.currentTarget as HTMLDivElement).style.borderColor = 'var(--border)'}
                 >
+                  <span style={{ fontSize: 13, color: 'var(--text-3)' }}>📄</span>
                   <span style={{ fontSize: 14, color: '#191919', fontWeight: 500 }}>
                     {s.topic_tag || s}{s.sme_name ? ` · ${s.sme_name}` : ''}
                   </span>
-                  <span style={{ color: 'var(--tm-magenta)', fontWeight: 700, fontSize: 14 }}>→</span>
                 </div>
               ))}
             </div>
@@ -294,7 +305,7 @@ function TypingIndicator() {
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
       <div style={{ width: 24, height: 24, background: 'var(--tm-magenta)', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, color: 'white', fontSize: 12 }}>T</div>
-      <div style={{ background: '#F3F3F3', borderRadius: '20px 20px 20px 4px', padding: '12px 18px', display: 'flex', gap: 5, alignItems: 'center' }}>
+      <div style={{ background: '#F7F7F7', border: '1px solid #EBEBEB', borderRadius: '20px 20px 20px 4px', padding: '12px 18px', display: 'flex', gap: 5, alignItems: 'center' }}>
         <Sparkles size={12} color="var(--tm-magenta)" style={{ marginRight: 4 }} />
         <span style={{ fontSize: 13, color: 'var(--text-3)' }}>Thoth is thinking…</span>
       </div>
