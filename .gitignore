@@ -31,3 +31,6 @@ npm-debug.log*
 *.swo
 .gstack/
 .vercel
+
+# Local-only trace captures
+traces/
