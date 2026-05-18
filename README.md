@@ -109,8 +109,11 @@ One new entry was added by hand: `article_34_trade_secret_baseline` (Hanada). Ar
 These are real failures that didn't get fixed in this branch — not because they're hard, but because they're upstream of where I was working:
 
 - **No Wei substance for Article 36 (bundled consent), Article 37 (pseudonymized vs anonymized), Article 41 (PIA)**. Routing-only entries direct users to Wei correctly, but there's no public KB content for these articles. Real fix: re-run Wei's interview specifically on these three topics. Auto-onboard supports this — just edit Wei's `topic` field in `profiles.json` to a different focal topic and re-run.
-- **OpenAI embedding switch pending**. `OPENAI_API_KEY=` placeholder in `.env.local`; `generateEmbedding()` is already `if OPENAI then OPENAI else HF`, so once the key arrives, no code change is needed. With native 1536-dim OpenAI embeddings, `CONFIDENCE_THRESHOLD` (currently 0.4 for HF MiniLM padded) can go back up to ~0.65 for higher precision.
 - **Multi-turn pronoun resolution (MT01-style)**. When a user says "Does that change if..." referencing a fact from a prior turn, the LLM in the routing path occasionally asks "what does 'that' refer to" instead of using the visible conversation history. Probably needs a small additional rule in the routing-path system prompt that says "if the question contains a pronoun and CONVERSATION SO FAR has a clear referent, resolve it before deciding action."
+
+## Embedding provider — OpenRouter (single gateway)
+
+Switched the embedding path from HuggingFace MiniLM to OpenAI `text-embedding-3-small` **routed via OpenRouter** (the same key already used for chat). This eliminates the need for a separate OpenAI or HuggingFace key: `OPENROUTER_API_KEY` alone powers chat AND embeddings. `generateEmbedding()` in `src/lib/claude.ts` prefers OpenRouter when available, with OpenAI direct and HuggingFace kept as fallbacks if someone wants to bypass OpenRouter. All 33 KB entries were re-embedded with `scripts/reembed-all.ts` after the switch — different providers live in different vector spaces, so a re-embed is mandatory when changing.
 
 ---
 

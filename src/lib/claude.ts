@@ -983,13 +983,20 @@ Return JSON only.`
 // ============================================
 // EMBEDDINGS — triggered at admin publish time
 // ============================================
-// TODO(option-C): when teammate sends OPENAI_API_KEY, this function will auto-
-// switch to text-embedding-3-small (the OpenAI branch below already exists).
-// OpenAI embeddings have much stronger semantic recall on paraphrased queries
-// than the HF MiniLM fallback we use today; doing so likely lets us raise
-// CONFIDENCE_THRESHOLD back to 0.6-0.7 for higher precision. No code change
-// needed — just populate OPENAI_API_KEY in .env.local and re-deploy.
+// Provider preference (first wins):
+//   1. OpenRouter  — routes to OpenAI text-embedding-3-small, native 1536-dim.
+//      Single key (OPENROUTER_API_KEY) already used for chat. Recommended.
+//   2. OpenAI direct — only if a separate OPENAI_API_KEY is set. Same model,
+//      same dims, just bypasses OpenRouter.
+//   3. HuggingFace  — MiniLM 384-dim padded to 1536. Lower recall; legacy fallback.
+//
+// Important: embeddings from different providers live in different vector spaces.
+// Switching providers requires re-embedding the entire KB (see scripts/reembed-all.ts).
 export async function generateEmbedding(text: string): Promise<number[]> {
+  if (process.env.OPENROUTER_API_KEY) {
+    return generateEmbeddingOpenRouter(text)
+  }
+
   if (process.env.OPENAI_API_KEY) {
     const { OpenAI } = await import('openai')
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
@@ -1004,7 +1011,31 @@ export async function generateEmbedding(text: string): Promise<number[]> {
     return generateEmbeddingHuggingFace(text)
   }
 
-  throw new Error('No embedding provider. Add OPENAI_API_KEY or HUGGINGFACE_API_KEY to .env.local')
+  throw new Error('No embedding provider. Add OPENROUTER_API_KEY, OPENAI_API_KEY, or HUGGINGFACE_API_KEY to .env.local')
+}
+
+async function generateEmbeddingOpenRouter(text: string): Promise<number[]> {
+  const response = await fetch('https://openrouter.ai/api/v1/embeddings', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'openai/text-embedding-3-small',
+      input: text,
+    }),
+  })
+  if (!response.ok) {
+    const body = await response.text().catch(() => '')
+    throw new Error(`OpenRouter embedding failed (${response.status}): ${body.slice(0, 300)}`)
+  }
+  const data = await response.json() as { data?: Array<{ embedding: number[] }> }
+  const emb = data?.data?.[0]?.embedding
+  if (!Array.isArray(emb) || emb.length === 0) {
+    throw new Error('OpenRouter embedding returned no vector')
+  }
+  return emb
 }
 
 async function generateEmbeddingHuggingFace(text: string): Promise<number[]> {
