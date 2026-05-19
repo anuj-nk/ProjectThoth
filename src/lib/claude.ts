@@ -83,6 +83,10 @@ export interface QueryResult {
   clarifying_question?: string
   routed_sme?: SMERow
   routed_smes?: SMERow[]
+  // Dual-action handoff — populated when action='answered' AND the user's
+  // current message describes an active/in-progress case. Mirrors the field
+  // on the canonical QueryResult in src/types/index.ts.
+  also_route_sme?: SMERow
   routing_reason?: string
   kb_entries_used: string[]
   confidence_score: number
