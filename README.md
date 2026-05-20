@@ -1,5 +1,7 @@
 # Suzy's eval branch — 5/18 summary
 
+[Live deployment app link](https://bonus-thoth-chick-fil-b-2.vercel.app/ "Project Thoth — bonus fork")
+
 Branch `Suzy_eval_5.18`. Forked from `main` after Lewis's domain-shift + structure work and Iris's frontend baseline. Everything here is **on top of** those — no taxonomy / domain reshuffling, no design-system changes. Focus: user-branch evaluation prep for check-in #2.
 
 ---
