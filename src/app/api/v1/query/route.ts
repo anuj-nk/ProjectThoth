@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireBenchmarkAuth } from '@/lib/auth'
 import { querySessionsApi, kbV1Api, smeApi } from '@/lib/supabase'
 import { callLLM, generateEmbedding } from '@/lib/claude'
+import { rankHybridKbResults, shouldFallbackToApprovedKb } from '@/lib/query-retrieval'
+import { resolveDeterministicRoute } from '@/lib/query-routing'
 
 const DISCLAIMER = 'This information is based on approved expert knowledge and does not constitute professional advice.'
 const CONFIDENCE_THRESHOLD = parseFloat(process.env.CONFIDENCE_THRESHOLD ?? '0.75')
@@ -31,8 +33,13 @@ export async function POST(req: NextRequest) {
 
     // 2. Embed + vector search
     const embedding = await generateEmbedding(question)
-    const kbResults = await kbV1Api.semanticSearch(embedding, 0.3, 5)
-    const topScore = kbResults[0]?.similarity ?? 0
+    let kbResults = await kbV1Api.semanticSearch(embedding, 0.15, 8)
+    let rankedRetrieval = rankHybridKbResults(kbResults, question, recentTurns, CONFIDENCE_THRESHOLD)
+
+    if (shouldFallbackToApprovedKb(kbResults, rankedRetrieval.answerable)) {
+      kbResults = await kbV1Api.getAll('approved')
+      rankedRetrieval = rankHybridKbResults(kbResults, question, recentTurns, CONFIDENCE_THRESHOLD)
+    }
 
     let totalUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, model: '' }
     const addUsage = (u: any) => {
@@ -45,9 +52,11 @@ export async function POST(req: NextRequest) {
 
     let responsePayload: any
 
-    if (topScore >= CONFIDENCE_THRESHOLD && kbResults.some((e: any) => e.exposable_to_users)) {
+    if (rankedRetrieval.answerable && rankedRetrieval.results.some((e: any) => e.exposable_to_users)) {
       // ============ Answer path: grounded + cited + multi-turn ============
-      const exposable = kbResults.filter((e: any) => e.exposable_to_users)
+      const exposable = rankedRetrieval.results
+        .filter((e: any) => e.exposable_to_users)
+        .slice(0, 5)
 
       // P1: format the KB block with explicit [KB-N] markers + SME name +
       // similarity. The LLM is told to cite [KB-N] inline.
@@ -113,6 +122,7 @@ ${kbBlock}`
       const allSMEs = await smeApi.getAll()
       const validSmeNames  = new Set(allSMEs.map((s: any) => String(s.full_name || '').toLowerCase()))
       const validSmeEmails = new Set(allSMEs.map((s: any) => String(s.email || '').toLowerCase()))
+      const deterministicRoute = resolveDeterministicRoute(question, allSMEs)
 
       const smeList = allSMEs.map((s: any) =>
         `- ${s.full_name} (${s.domain}): topics=[${(s.topics || []).join(', ')}] email=${s.email}`
@@ -147,19 +157,24 @@ Return ONLY valid JSON (no prose, no code fences):
   "routed_to": [{"type": "sme" | "admin", "sme_name": string | null, "sme_email": string | null, "specialization": string, "reason": string}]
 }`
 
-      const llmResult = await callLLM(routingPrompt, [{ role: 'user', content: question }], 500)
-      addUsage(llmResult.usage)
-
-      let parsed: any = {
+      let parsed: any = deterministicRoute || {
         decision: 'routing',
         routed_to: [{ type: 'admin', sme_name: null, sme_email: null, specialization: 'General', reason: 'No matching SME found' }],
       }
-      try {
-        const cleaned = llmResult.text.replace(/^```json\s*/im, '').replace(/\s*```$/im, '').trim()
-        const s = cleaned.search(/[[{]/)
-        const e = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'))
-        parsed = JSON.parse(cleaned.slice(s, e + 1))
-      } catch { /* use fallback */ }
+
+      if (!deterministicRoute) {
+        const llmResult = await callLLM(routingPrompt, [{ role: 'user', content: question }], 500)
+        addUsage(llmResult.usage)
+
+        try {
+          const cleaned = llmResult.text.replace(/^```json\s*/im, '').replace(/\s*```$/im, '').trim()
+          const s = cleaned.search(/[[{]/)
+          const e = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'))
+          parsed = JSON.parse(cleaned.slice(s, e + 1))
+        } catch { /* use fallback */ }
+      } else {
+        totalUsage.model = 'deterministic-routing'
+      }
 
       // P3: validate the LLM's routing decision. If it claims an SME that
       // doesn't exist in our registry, force the entry to admin. This catches

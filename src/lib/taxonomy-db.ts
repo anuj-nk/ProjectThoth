@@ -15,6 +15,14 @@ function normalizeText(raw: string): string {
   return raw.toLowerCase().trim()
 }
 
+function labelize(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\b\w/g, char => char.toUpperCase())
+}
+
 function normalizeTopicRow(row: any): TopicEntry {
   return {
     id: row.id,
@@ -102,6 +110,62 @@ export async function normalizeDomainFromDb(raw: unknown): Promise<string | null
 
   if (aliasError) throw aliasError
   return alias?.domain_value ?? null
+}
+
+export async function getDomainLabel(domain: string): Promise<string | null> {
+  const { data, error } = await supabaseAdmin
+    .from('sme_domains')
+    .select('label')
+    .eq('value', domain)
+    .maybeSingle()
+
+  if (error) throw error
+  return data?.label ?? null
+}
+
+export async function ensureDomainExists(raw: unknown): Promise<{ value: string; label: string; created: boolean }> {
+  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+    return { value: 'other', label: 'Other', created: false }
+  }
+
+  const existing = await normalizeDomainFromDb(raw)
+  if (existing) {
+    return {
+      value: existing,
+      label: await getDomainLabel(existing) ?? labelize(existing),
+      created: false,
+    }
+  }
+
+  const value = canonicalize(raw) || 'other'
+  const label = labelize(raw)
+  const alias = normalizeText(raw)
+
+  const { data: domain, error: domainError } = await supabaseAdmin
+    .from('sme_domains')
+    .upsert(
+      { value, label, category: 'other', active: true },
+      { onConflict: 'value' }
+    )
+    .select('value, label')
+    .single()
+
+  if (domainError) throw domainError
+
+  const { error: aliasError } = await supabaseAdmin
+    .from('sme_domain_aliases')
+    .upsert(
+      { alias, domain_value: value },
+      { onConflict: 'alias' }
+    )
+
+  if (aliasError) throw aliasError
+
+  return {
+    value: domain?.value ?? value,
+    label: domain?.label ?? label,
+    created: true,
+  }
 }
 
 function matchTopic(raw: string, topics: TopicEntry[]): string | null {

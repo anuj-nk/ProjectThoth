@@ -60,27 +60,6 @@ const DOMAIN_CATEGORY_LABELS: Record<string, string> = {
   other: 'Other',
 }
 
-const GIX_EXCLUDED_DOMAIN_VALUES = new Set([
-  'academics', 'career_services', 'facilities', 'prototyping_lab',
-  'admissions', 'it_purchasing', 'student_wellbeing',
-  'research', 'academic_support', 'student_support',
-])
-
-const TMOBILE_SUPPLEMENT_DOMAINS: DomainEntry[] = [
-  { value: 'legal', label: 'Legal', category: 'legal', active: true },
-  { value: 'compliance', label: 'Compliance', category: 'legal', active: true },
-  { value: 'regulatory_affairs', label: 'Regulatory Affairs', category: 'legal', active: true },
-  { value: 'human_resources', label: 'Human Resources', category: 'hr', active: true },
-  { value: 'talent_acquisition', label: 'Talent Acquisition', category: 'hr', active: true },
-  { value: 'network_engineering', label: 'Network Engineering', category: 'telecom', active: true },
-  { value: 'spectrum_management', label: 'Spectrum Management', category: 'telecom', active: true },
-  { value: 'customer_experience', label: 'Customer Experience', category: 'customer_exp', active: true },
-  { value: 'retail_operations', label: 'Retail Operations', category: 'operations', active: true },
-  { value: 'supply_chain', label: 'Supply Chain', category: 'operations', active: true },
-  { value: 'finance', label: 'Finance', category: 'finance', active: true },
-  { value: 'financial_planning', label: 'Financial Planning & Analysis', category: 'finance', active: true },
-]
-
 export default function SMERegisterPage() {
   const router = useRouter()
   const [screen, setScreen] = useState<Screen>('paste')
@@ -151,13 +130,8 @@ export default function SMERegisterPage() {
         const rawDomains: DomainEntry[] = Array.isArray(data.domains) ? data.domains : []
         const nextTopics: TopicEntry[] = Array.isArray(data.topics) ? data.topics : []
 
-        // Filter out GIX-specific domains, then merge T-Mobile supplements
-        const filtered = rawDomains.filter(d => !GIX_EXCLUDED_DOMAIN_VALUES.has(d.value) && d.category !== 'academic')
-        const existingValues = new Set(filtered.map(d => d.value))
-        const nextDomains = [...filtered, ...TMOBILE_SUPPLEMENT_DOMAINS.filter(d => !existingValues.has(d.value))]
-
         setTaxonomyError('')
-        if (nextDomains.length > 0) setDomains(nextDomains)
+        if (rawDomains.length > 0) setDomains(rawDomains)
         setDomainTopics(nextTopics)
         setTopicById(prev => ({
           ...prev,

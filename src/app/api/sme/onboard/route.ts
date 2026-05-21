@@ -11,7 +11,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { smeApi } from '@/lib/supabase'
 import { extractProfile } from '@/lib/claude'
-import { getDomainValues, normalizeDomainFromDb, normalizeTopicsFromDb } from '@/lib/taxonomy-db'
+import { ensureDomainExists, getDomainValues, normalizeDomainFromDb, normalizeTopicsFromDb } from '@/lib/taxonomy-db'
 import type { CreateSMEProfile } from '@/types'
 
 export async function POST(req: NextRequest) {
@@ -55,19 +55,7 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    // P7: normalize domain before insert so display-form values
-    // ("Career Services") don't trip the Postgres CHECK constraint.
-    const canonicalDomain = await normalizeDomainFromDb(domain)
-    if (!canonicalDomain) {
-      const domains = await getDomainValues()
-      return NextResponse.json(
-        {
-          error: `Invalid domain "${domain}". Allowed values: ${domains.join(', ')}`,
-          code: 'INVALID_DOMAIN',
-        },
-        { status: 400 }
-      )
-    }
+    const canonicalDomain = await ensureDomainExists(domain)
 
     const existing = await smeApi.getByEmail(email)
     if (existing) {
@@ -82,7 +70,7 @@ export async function POST(req: NextRequest) {
       full_name,
       email,
       title: title || undefined,
-      domain: canonicalDomain,
+      domain: canonicalDomain.value,
       topics: topics || [],
       exclusions: exclusions || [],
       routing_preferences: routing_preferences || [],
