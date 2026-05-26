@@ -155,6 +155,8 @@ export async function POST(req: NextRequest) {
             topic_tag: Array.isArray(entry.topic_tag) ? entry.topic_tag : [entry.topic_tag],
             question_framing: entry.question_framing,
             synthesized_answer: entry.synthesized_answer,
+            retrieval_metadata: entry.retrieval_metadata,
+            answer_policy: entry.answer_policy,
             exposable_to_users: entry.exposable_to_users,
             supporting_doc_ids: docIds.length > 0 ? docIds : undefined,
             raw_transcript_id: transcript.transcript_id,

@@ -5,6 +5,9 @@
 // ============================================
 
 import { NextRequest, NextResponse } from 'next/server'
+import { PDFParse } from 'pdf-parse'
+
+export const runtime = 'nodejs'
 
 export async function POST(req: NextRequest) {
   try {
@@ -27,12 +30,14 @@ export async function POST(req: NextRequest) {
     let text = ''
 
     if (name.endsWith('.pdf')) {
-      // Use the inner lib path to skip pdf-parse's test runner, which calls
-      // browser-only APIs (DOMMatrix) and crashes in Node.js server context.
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const pdfParse = require('pdf-parse/lib/pdf-parse')
-      const parsed = await pdfParse(buffer)
-      text = parsed.text?.trim() ?? ''
+      const parser = new PDFParse({ data: buffer })
+
+      try {
+        const parsed = await parser.getText()
+        text = parsed.text?.trim() ?? ''
+      } finally {
+        await parser.destroy()
+      }
     } else {
       // Treat everything else (txt, md, rtf…) as UTF-8 text
       text = buffer.toString('utf-8').trim()

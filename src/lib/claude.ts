@@ -4,6 +4,7 @@
 // ============================================
 
 import { buildAdaptiveInterviewPrompt } from '@/lib/interview-seeds'
+import { buildKnowledgeMetadata, type AnswerPolicy, type KnowledgeRetrievalMetadata } from '@/lib/kb-metadata'
 
 export type LlmUsage = {
   prompt_tokens: number
@@ -92,6 +93,15 @@ export interface InterviewMessage {
   role: 'sme' | 'assistant'
   content: string
   timestamp?: string
+}
+
+export type SynthesisEntry = {
+  topic_tag: string[]
+  question_framing: string
+  synthesized_answer: string
+  exposable_to_users: boolean
+  retrieval_metadata: KnowledgeRetrievalMetadata
+  answer_policy: AnswerPolicy
 }
 
 // ============================================
@@ -254,6 +264,112 @@ function parseJSON<T>(text: string, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+function slugifyTopic(value: string): string {
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  return slug || 'general_knowledge'
+}
+
+function sentenceFromText(text: string): string {
+  return text
+    .replace(/\s+/g, ' ')
+    .replace(/^(SME|Thoth|Assistant|User):\s*/i, '')
+    .trim()
+}
+
+function isSensitiveOrRouteOnly(text: string): boolean {
+  return /\b(route|routed|forward|connect|refer|iss|visa|sevis|confidential|private|sensitive|must not|never answer)\b/i.test(text)
+}
+
+function normalizeSynthesisEntry(raw: any, topic: string): SynthesisEntry | null {
+  const answer = typeof raw?.synthesized_answer === 'string'
+    ? sentenceFromText(raw.synthesized_answer)
+    : ''
+  if (answer.length < 20) return null
+
+  const rawTags = Array.isArray(raw?.topic_tag) ? raw.topic_tag : [raw?.topic_tag || topic]
+  const topic_tag = rawTags
+    .map((tag: any) => slugifyTopic(String(tag)))
+    .filter(Boolean)
+
+  const question = typeof raw?.question_framing === 'string' && raw.question_framing.trim()
+    ? sentenceFromText(raw.question_framing)
+    : `What should I know about ${topic}?`
+  const exposable = Boolean(raw?.exposable_to_users ?? !isSensitiveOrRouteOnly(answer))
+  const metadata = buildKnowledgeMetadata({
+    topicTags: topic_tag.length ? topic_tag : [slugifyTopic(topic)],
+    question,
+    answer,
+    exposableToUsers: exposable,
+    rawMetadata: raw?.retrieval_metadata,
+    rawPolicy: raw?.answer_policy,
+  })
+
+  return {
+    topic_tag: topic_tag.length ? topic_tag : [slugifyTopic(topic)],
+    question_framing: question,
+    synthesized_answer: answer,
+    exposable_to_users: exposable,
+    ...metadata,
+  }
+}
+
+function fallbackSynthesisEntries(transcriptText: string, topic: string): SynthesisEntry[] {
+  const topicSlug = slugifyTopic(topic)
+  const smeStatements = transcriptText
+    .split(/\n+/)
+    .map(sentenceFromText)
+    .filter(line => line.length >= 40 && !/^what\b/i.test(line))
+
+  const candidates = smeStatements.length ? smeStatements : [sentenceFromText(transcriptText)]
+  return candidates.slice(0, 6).map((statement, index) => {
+    const routeOnly = isSensitiveOrRouteOnly(statement)
+    const tag = routeOnly
+      ? `${topicSlug}_routing`
+      : index === 0
+        ? topicSlug
+        : `${topicSlug}_${index + 1}`
+
+    const question = routeOnly
+      ? `When should questions about ${topic} be routed instead of answered directly?`
+      : `What should I know about ${topic}?`
+    const metadata = buildKnowledgeMetadata({
+      topicTags: [slugifyTopic(tag)],
+      question,
+      answer: statement,
+      exposableToUsers: !routeOnly,
+    })
+
+    return {
+      topic_tag: [slugifyTopic(tag)],
+      question_framing: question,
+      synthesized_answer: statement,
+      exposable_to_users: !routeOnly,
+      ...metadata,
+    }
+  })
+}
+
+export function parseSynthesisEntries(rawText: string, transcriptText: string, topic: string): SynthesisEntry[] {
+  const fallback = fallbackSynthesisEntries(transcriptText, topic)
+  const parsed = parseJSON<any>(rawText, fallback)
+  const rawEntries = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.entries)
+      ? parsed.entries
+      : Array.isArray(parsed?.knowledge_entries)
+        ? parsed.knowledge_entries
+        : []
+
+  const normalized = rawEntries
+    .map((entry: any) => normalizeSynthesisEntry(entry, topic))
+    .filter((entry: SynthesisEntry | null): entry is SynthesisEntry => Boolean(entry))
+
+  return normalized.length > 0 ? normalized.slice(0, 6) : fallback
 }
 
 // ============================================
@@ -434,7 +550,18 @@ Required format:
     "topic_tag": "snake_case_topic_label",
     "question_framing": "The question this entry answers, written as a natural user question",
     "synthesized_answer": "The answer in 2-4 clear sentences. Use the SME voice but rewrite for clarity.",
-    "exposable_to_users": true
+    "exposable_to_users": true,
+    "retrieval_metadata": {
+      "question_variants": ["Alternate natural ways a user may ask this"],
+      "keywords": ["short retrieval keywords"],
+      "entities": ["Named programs, policies, articles, systems, or forms"],
+      "route_triggers": ["Phrases that should route instead of answer, such as fee waiver or specific case"]
+    },
+    "answer_policy": {
+      "answer_mode": "answer",
+      "sensitivity": "low",
+      "route_reason": "Optional reason if answer_mode is route"
+    }
   }
 ]
 
@@ -443,6 +570,8 @@ Rules:
 - question_framing should sound like a real user question
 - synthesized_answer must be 2-4 sentences — no padding, no filler
 - exposable_to_users: false if the SME flagged this topic as sensitive or internal-only
+- answer_policy.answer_mode must be "route" when the entry is only useful for routing or describes topics the system must not answer directly
+- route_triggers should include specific phrases that override answer behavior and route to a human
 - Do NOT fabricate anything not in the transcript
 - Cluster related points — avoid redundant entries
 - Do NOT include the SME's personal name in synthesized_answer`
@@ -541,12 +670,7 @@ export async function conductInterview(
 export async function synthesizeKBEntries(
   transcript: InterviewMessage[],
   topic: string
-): Promise<Array<{
-  topic_tag: string
-  question_framing: string
-  synthesized_answer: string
-  exposable_to_users: boolean
-}>> {
+): Promise<SynthesisEntry[]> {
   const transcriptText = transcript
     .map(m => `${m.role === 'assistant' ? 'Thoth' : 'SME'}: ${m.content}`)
     .join('\n\n')
@@ -557,15 +681,7 @@ export async function synthesizeKBEntries(
     1500
   )
 
-  const fallback = [{
-    topic_tag: topic.toLowerCase().replace(/\s+/g, '_'),
-    question_framing: `What should I know about ${topic}?`,
-    synthesized_answer: transcriptText.slice(0, 300),
-    exposable_to_users: true
-  }]
-
-  const parsed = parseJSON(text, fallback)
-  return Array.isArray(parsed) ? parsed : fallback
+  return parseSynthesisEntries(text, transcriptText, topic)
 }
 
 export async function handleUserQuery(

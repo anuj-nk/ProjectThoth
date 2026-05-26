@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireBenchmarkAuth } from '@/lib/auth'
 import { smeApi, kbApi, interviewApi, materialsApi, supabaseAdmin } from '@/lib/supabase'
-import { callLLM, SYNTHESIS_SYSTEM_PROMPT } from '@/lib/claude'
+import { callLLM, parseSynthesisEntries, SYNTHESIS_SYSTEM_PROMPT } from '@/lib/claude'
 import { dbEntryToSpec } from '@/lib/v1-mappers'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ sme_id: string }> }) {
@@ -14,35 +14,37 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sme
     if (!sme) return NextResponse.json({ error: 'SME not found', code: 'NOT_FOUND' }, { status: 404 })
 
     const body = await req.json()
-    const { interview_ids, material_ids, topic } = body
+    const interview_ids = Array.isArray(body.interview_ids) ? body.interview_ids : []
+    const material_ids = Array.isArray(body.material_ids) ? body.material_ids : []
+    const { topic } = body
     if (!topic) return NextResponse.json({ error: 'Missing required field: topic', code: 'MISSING_FIELDS' }, { status: 400 })
 
     // Load interview transcripts
-    const interviewTexts: string[] = []
-    for (const id of (interview_ids || [])) {
+    const interviewTexts = (await Promise.all(interview_ids.map(async (id: string) => {
       const session = await interviewApi.getById(id)
       if (session?.message_history) {
         const turns = (session.message_history as any[]).map((m: any) =>
           `${m.role === 'assistant' ? 'Thoth' : 'SME'}: ${m.content}`
         ).join('\n')
-        interviewTexts.push(turns)
+        return turns
       }
-    }
+      return ''
+    }))).filter(Boolean)
 
     // Load material content (text extraction for PDFs is basic for PoC)
-    const materialTexts: string[] = []
-    for (const mid of (material_ids || [])) {
+    const materialTexts = (await Promise.all(material_ids.map(async (mid: string) => {
       const mat = await materialsApi.getById(mid)
       if (mat) {
         try {
           const { data } = await supabaseAdmin.storage.from('sme-docs').download(mat.storage_path)
           if (data) {
             const text = await data.text()
-            materialTexts.push(`[Material: ${mat.title}]\n${text.slice(0, 2000)}`)
+            return `[Material: ${mat.title}]\n${text.slice(0, 2000)}`
           }
         } catch { /* skip unreadable materials */ }
       }
-    }
+      return ''
+    }))).filter(Boolean)
 
     const combinedText = [
       interviewTexts.length ? `INTERVIEW TRANSCRIPTS:\n${interviewTexts.join('\n\n---\n\n')}` : '',
@@ -59,29 +61,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sme
       1500
     )
 
-    const topicLower = topic.toLowerCase().replace(/\s+/g, '_')
-
-    let entries: any[] = []
-    try {
-      const cleaned = llmResult.text.replace(/^```json\s*/im, '').replace(/\s*```$/im, '').trim()
-      const start = cleaned.search(/[[{]/)
-      const end = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'))
-      entries = JSON.parse(cleaned.slice(start, end + 1))
-      if (!Array.isArray(entries)) entries = [entries]
-    } catch {
-      entries = [{ topic_tag: topicLower, question_framing: `What should I know about ${topic}?`, synthesized_answer: combinedText.slice(0, 300), exposable_to_users: true }]
-    }
-
-    // Normalize topic_tag to text[] right after parsing so every downstream
-    // consumer (find / insert / response mapper) sees the same shape.
-    // The Postgres column is TEXT[]; raw strings cause "malformed array literal" 500s.
-    entries = entries.map((e: any) => {
-      const raw = e.topic_tag
-      const tags = Array.isArray(raw)
-        ? raw.map((t: any) => String(t).toLowerCase().replace(/\s+/g, '_')).filter(Boolean)
-        : [String(raw || topicLower).toLowerCase().replace(/\s+/g, '_')]
-      return { ...e, topic_tag: tags.length ? tags : [topicLower] }
-    })
+    const entries = parseSynthesisEntries(llmResult.text, combinedText, topic)
+    const topicLower = topic.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
 
     // Spec returns ONE entry. Pick the one whose topic_tag best matches the requested topic.
     // Our internal synthesis produces 4-6 entries; we pick the best match and save all, returning the best.
@@ -91,22 +72,23 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sme
 
     // Store source IDs as a structured object in supporting_doc_ids so GET /knowledge/{id}
     // can reconstruct sources correctly (spec requires interviews[] and materials[]).
-    const sourceDocs = { interviews: interview_ids || [], materials: material_ids || [] }
+    const sourceDocs = { interviews: interview_ids, materials: material_ids }
 
     // Insert all entries (saves knowledge), but return the best match
-    const insertedIds: string[] = []
-    for (const e of entries) {
-      const row = await kbApi.create({
+    const createdRows = await Promise.all(entries.map(e =>
+      kbApi.create({
         sme_id,
-        topic_tag: e.topic_tag,        // text[] from normalization above
+        topic_tag: e.topic_tag,
         question_framing: e.question_framing,
         synthesized_answer: e.synthesized_answer,
-        exposable_to_users: e.exposable_to_users ?? true,
+        retrieval_metadata: e.retrieval_metadata,
+        answer_policy: e.answer_policy,
+        exposable_to_users: e.exposable_to_users,
         status: 'draft',
         supporting_doc_ids: sourceDocs as any,
       })
-      insertedIds.push(row.entry_id)
-    }
+    ))
+    const insertedIds = createdRows.map(row => row.entry_id)
 
     // Fetch the inserted row that matches `best`
     const bestIndex = entries.indexOf(best)

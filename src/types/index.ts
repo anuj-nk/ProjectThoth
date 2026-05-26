@@ -40,6 +40,17 @@ export interface KBEntry {
   topic_tag: string[]   // primary topic at [0]; secondary tags at [1..n] (schema v0.2)
   question_framing: string
   synthesized_answer: string
+  retrieval_metadata: {
+    question_variants: string[]
+    keywords: string[]
+    entities: string[]
+    route_triggers: string[]
+  }
+  answer_policy: {
+    answer_mode: 'answer' | 'route' | 'clarify'
+    sensitivity: 'low' | 'medium' | 'high'
+    route_reason?: string
+  }
   supporting_doc_ids: string[]
   exposable_to_users: boolean
   raw_transcript_id?: string

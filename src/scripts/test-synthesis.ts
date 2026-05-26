@@ -42,7 +42,7 @@ async function main() {
 
   entries.forEach((entry, i) => {
     console.log(`Entry ${i + 1}:`)
-    console.log(`  topic_tag:          ${entry.topic_tag}`)
+    console.log(`  topic_tag:          ${entry.topic_tag.join(', ')}`)
     console.log(`  question_framing:   ${entry.question_framing}`)
     console.log(`  synthesized_answer: ${entry.synthesized_answer}`)
     console.log(`  exposable_to_users: ${entry.exposable_to_users}`)
@@ -56,7 +56,9 @@ async function main() {
   const issues: string[] = []
 
   entries.forEach((e, i) => {
-    if (!e.topic_tag.match(/^[a-z_]+$/))
+    if (!Array.isArray(e.topic_tag) || e.topic_tag.length === 0)
+      issues.push(`Entry ${i + 1}: topic_tag must be a non-empty array`)
+    if (e.topic_tag.some(tag => !tag.match(/^[a-z0-9_]+$/)))
       issues.push(`Entry ${i + 1}: topic_tag "${e.topic_tag}" is not snake_case`)
     if (!e.question_framing.includes('?'))
       issues.push(`Entry ${i + 1}: question_framing doesn't look like a question`)

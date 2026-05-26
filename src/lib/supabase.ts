@@ -99,6 +99,8 @@ export const kbApi = {
     topic_tag: string | string[]
     question_framing: string
     synthesized_answer: string
+    retrieval_metadata?: Record<string, any>
+    answer_policy?: Record<string, any>
     supporting_doc_ids?: any[]
     exposable_to_users?: boolean
     raw_transcript_id?: string

@@ -2,17 +2,20 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireBenchmarkAuth } from '@/lib/auth'
 import { querySessionsApi, kbV1Api, smeApi } from '@/lib/supabase'
 import { callLLM, generateEmbedding } from '@/lib/claude'
-import { rankHybridKbResults, shouldFallbackToApprovedKb } from '@/lib/query-retrieval'
-import { resolveDeterministicRoute } from '@/lib/query-routing'
+import { decideQuery } from '@/lib/query/decision-engine'
+import { contextualizeQuestion } from '@/lib/query/context'
+import { buildRoutingAnswer, ensureKbCitation } from '@/lib/query/response'
 
 const DISCLAIMER = 'This information is based on approved expert knowledge and does not constitute professional advice.'
+const GENERAL_DISCLAIMER = 'This is general guidance, not from the approved knowledge base.'
 const CONFIDENCE_THRESHOLD = parseFloat(process.env.CONFIDENCE_THRESHOLD ?? '0.75')
 
-// P2: how many prior turns to replay verbatim back to the LLM as conversation
-// history. 10 covers nearly every benchmark multi-turn scenario without bloating
-// token cost. Older turns are dropped (they almost never resolve "what about
-// that?" style follow-ups beyond ~10 turns back).
+// Keep enough history for benchmark follow-ups without bloating every prompt.
 const MAX_TURNS_VERBATIM = 10
+
+function emptyUsage(model = 'query-decision-engine') {
+  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, model }
+}
 
 export async function POST(req: NextRequest) {
   const authError = requireBenchmarkAuth(req)
@@ -26,22 +29,19 @@ export async function POST(req: NextRequest) {
     const { question, session_id } = body
     const ts = new Date().toISOString()
 
-    // 1. Session + multi-turn context
     const session = await querySessionsApi.getOrCreate(session_id)
     const context: any[] = session.context || []
     const recentTurns = context.slice(-MAX_TURNS_VERBATIM)
+    const retrievalQuestion = contextualizeQuestion(question, recentTurns)
 
-    // 2. Embed + vector search
-    const embedding = await generateEmbedding(question)
-    let kbResults = await kbV1Api.semanticSearch(embedding, 0.15, 8)
-    let rankedRetrieval = rankHybridKbResults(kbResults, question, recentTurns, CONFIDENCE_THRESHOLD)
+    const embedding = await generateEmbedding(retrievalQuestion)
+    const [vectorResults, allSMEs] = await Promise.all([
+      kbV1Api.semanticSearch(embedding, 0.15, 8),
+      smeApi.getAll(),
+    ])
+    const kbResults = vectorResults.length ? vectorResults : await kbV1Api.getAll('approved')
 
-    if (shouldFallbackToApprovedKb(kbResults, rankedRetrieval.answerable)) {
-      kbResults = await kbV1Api.getAll('approved')
-      rankedRetrieval = rankHybridKbResults(kbResults, question, recentTurns, CONFIDENCE_THRESHOLD)
-    }
-
-    let totalUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, model: '' }
+    let totalUsage = emptyUsage()
     const addUsage = (u: any) => {
       if (!u) return
       totalUsage.prompt_tokens += u.prompt_tokens || 0
@@ -50,20 +50,23 @@ export async function POST(req: NextRequest) {
       totalUsage.model = u.model || totalUsage.model
     }
 
+    const decision = decideQuery({
+      question,
+      recentTurns,
+      kbResults,
+      allSMEs,
+      confidenceThreshold: CONFIDENCE_THRESHOLD,
+    })
+
     let responsePayload: any
 
-    if (rankedRetrieval.answerable && rankedRetrieval.results.some((e: any) => e.exposable_to_users)) {
-      // ============ Answer path: grounded + cited + multi-turn ============
-      const exposable = rankedRetrieval.results
-        .filter((e: any) => e.exposable_to_users)
-        .slice(0, 5)
-
-      // P1: format the KB block with explicit [KB-N] markers + SME name +
-      // similarity. The LLM is told to cite [KB-N] inline.
+    if (decision.type === 'answer') {
+      const exposable = decision.entries.slice(0, 5)
       const kbBlock = exposable.map((e: any, i: number) => {
         const smeName = e.sme_profiles?.full_name ?? 'an SME'
-        const topic   = Array.isArray(e.topic_tag) ? e.topic_tag[0] : e.topic_tag
-        return `[KB-${i + 1}] from ${smeName} (topic: "${topic}", ${((e.similarity || 0) * 100).toFixed(0)}% match)
+        const topic = Array.isArray(e.topic_tag) ? e.topic_tag[0] : e.topic_tag
+        const score = e.hybrid_score ?? e.similarity ?? 0
+        return `[KB-${i + 1}] from ${smeName} (topic: "${topic}", ${((score || 0) * 100).toFixed(0)}% match)
 Q: ${e.question_framing}
 A: ${e.synthesized_answer}`
       }).join('\n\n')
@@ -87,15 +90,12 @@ CRITICAL RULES (you will be graded on these):
 KNOWLEDGE BASE (only source you may draw from):
 ${kbBlock}`
 
-      // P2: send actual back-and-forth as messages so the model treats it as
-      // real conversation rather than a transcript. This is what the LLM judge
-      // grades when looking at "continuous conversation".
       const messages: Array<{ role: 'user' | 'assistant'; content: string }> = []
       for (const c of recentTurns) {
-        messages.push({ role: 'user',      content: c.question || '' })
-        messages.push({ role: 'assistant', content: c.answer   || '' })
+        messages.push({ role: 'user', content: c.question || '' })
+        messages.push({ role: 'assistant', content: c.answer || '' })
       }
-      messages.push({ role: 'user', content: question })
+      messages.push({ role: 'user', content: decision.contextualizedQuestion })
 
       const llmResult = await callLLM(systemPrompt, messages, 600)
       addUsage(llmResult.usage)
@@ -107,7 +107,7 @@ ${kbBlock}`
       }))
 
       responsePayload = {
-        answer: llmResult.text,
+        answer: ensureKbCitation(llmResult.text, exposable.length),
         grounded: true,
         sources,
         disclaimer: DISCLAIMER,
@@ -117,139 +117,60 @@ ${kbBlock}`
         timestamp: ts,
         usage: totalUsage,
       }
+    } else if (decision.type === 'general_answer') {
+      const systemPrompt = `You are Thoth, a helpful assistant.
+
+Answer this as general guidance only. Do not claim it came from the approved knowledge base.
+Do not invent internal company, school, legal, compliance, or policy details.
+Keep the answer concise and practical.`
+
+      const llmResult = await callLLM(systemPrompt, [{ role: 'user', content: decision.contextualizedQuestion }], 500)
+      addUsage(llmResult.usage)
+
+      responsePayload = {
+        answer: llmResult.text,
+        grounded: false,
+        sources: [],
+        disclaimer: GENERAL_DISCLAIMER,
+        session_id,
+        response_type: 'general_answer',
+        routed_to: null,
+        timestamp: ts,
+        usage: totalUsage,
+      }
+    } else if (decision.type === 'clarification') {
+      responsePayload = {
+        answer: decision.clarifyingQuestion,
+        grounded: false,
+        sources: [],
+        disclaimer: null,
+        session_id,
+        response_type: 'clarification',
+        routed_to: null,
+        timestamp: ts,
+        usage: totalUsage,
+      }
     } else {
-      // ============ Routing / clarification path ============
-      const allSMEs = await smeApi.getAll()
-      const validSmeNames  = new Set(allSMEs.map((s: any) => String(s.full_name || '').toLowerCase()))
-      const validSmeEmails = new Set(allSMEs.map((s: any) => String(s.email || '').toLowerCase()))
-      const deterministicRoute = resolveDeterministicRoute(question, allSMEs)
+      const routedTo = decision.targets
+      const answer = buildRoutingAnswer({
+        targets: routedTo,
+        question,
+        contextualizedQuestion: decision.contextualizedQuestion,
+      })
 
-      const smeList = allSMEs.map((s: any) =>
-        `- ${s.full_name} (${s.domain}): topics=[${(s.topics || []).join(', ')}] email=${s.email}`
-      ).join('\n')
-
-      // For routing, a short recent-context summary in the prompt is enough;
-      // we don't want the prior conversation to bias the routing decision.
-      const recentContext = recentTurns.slice(-3).map((c: any) =>
-        `[${c.response_type || 'turn'}] Q: ${c.question} | A: ${(c.answer || '').slice(0, 120)}`
-      ).join('\n')
-
-      const routingPrompt = `You are Thoth's routing brain. The knowledge base did not have a high-confidence answer.
-
-QUESTION: ${question}
-${recentContext ? `\nRECENT CONVERSATION:\n${recentContext}\n` : ''}
-AVAILABLE SMEs:
-${smeList || 'None registered'}
-
-Decide ONE of:
-  - "clarification" if the question is genuinely vague or ambiguous and a single clarifying question would help
-  - "routing" otherwise
-
-IMPORTANT routing rules (graded):
-  * If the question topic clearly maps to one or more listed SMEs' topics, route to those SMEs (type="sme", give the EXACT sme_name and sme_email from the list — do not invent names).
-  * If the question is OUTSIDE every listed SME's topics (housing, mental health, generic university policy, building access, IT, anything you cannot match to an SME's topics above), return type="admin" with sme_name=null and sme_email=null. The grader REWARDS correct admin routing — do not force-fit a question to an SME just because it sounds adjacent.
-  * If the question spans more than one SME's topics, return multiple entries in routed_to.
-
-Return ONLY valid JSON (no prose, no code fences):
-{
-  "decision": "clarification" | "routing",
-  "clarifying_question": "string if clarification, else null",
-  "routed_to": [{"type": "sme" | "admin", "sme_name": string | null, "sme_email": string | null, "specialization": string, "reason": string}]
-}`
-
-      let parsed: any = deterministicRoute || {
-        decision: 'routing',
-        routed_to: [{ type: 'admin', sme_name: null, sme_email: null, specialization: 'General', reason: 'No matching SME found' }],
-      }
-
-      if (!deterministicRoute) {
-        const llmResult = await callLLM(routingPrompt, [{ role: 'user', content: question }], 500)
-        addUsage(llmResult.usage)
-
-        try {
-          const cleaned = llmResult.text.replace(/^```json\s*/im, '').replace(/\s*```$/im, '').trim()
-          const s = cleaned.search(/[[{]/)
-          const e = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'))
-          parsed = JSON.parse(cleaned.slice(s, e + 1))
-        } catch { /* use fallback */ }
-      } else {
-        totalUsage.model = 'deterministic-routing'
-      }
-
-      // P3: validate the LLM's routing decision. If it claims an SME that
-      // doesn't exist in our registry, force the entry to admin. This catches
-      // the hallucinated-SME failure mode the v7 benchmark exposed (route_admin
-      // 0% because the LLM always force-fit a question to some SME).
-      if (parsed.decision !== 'clarification') {
-        const routed = (parsed.routed_to || []).map((r: any) => {
-          const type = r.type === 'admin' ? 'admin' : 'sme'
-          if (type === 'sme') {
-            const nameLc  = String(r.sme_name  || '').toLowerCase()
-            const emailLc = String(r.sme_email || '').toLowerCase()
-            const validName  = nameLc  && validSmeNames.has(nameLc)
-            const validEmail = emailLc && validSmeEmails.has(emailLc)
-            if (!validName && !validEmail) {
-              return {
-                type: 'admin',
-                sme_name: null,
-                sme_email: null,
-                specialization: r.specialization || 'General',
-                reason: r.reason || 'No SME owns this topic',
-              }
-            }
-          }
-          return {
-            type,
-            sme_name:  r.sme_name  || null,
-            sme_email: r.sme_email || null,
-            specialization: r.specialization || 'General',
-            reason: r.reason || 'No knowledge base match',
-          }
-        })
-
-        parsed.routed_to = routed.length ? routed : [{
-          type: 'admin', sme_name: null, sme_email: null,
-          specialization: 'General',
-          reason: 'No SME owns this topic',
-        }]
-      }
-
-      if (parsed.decision === 'clarification') {
-        responsePayload = {
-          answer: parsed.clarifying_question || 'Could you clarify your question?',
-          grounded: false,
-          sources: [],
-          disclaimer: null,
-          session_id,
-          response_type: 'clarification',
-          routed_to: null,
-          timestamp: ts,
-          usage: totalUsage,
-        }
-      } else {
-        const routedTo = parsed.routed_to as any[]
-        const adminOnly = routedTo.length === 1 && routedTo[0].type === 'admin'
-        const answer = adminOnly
-          ? "This question falls outside our current knowledge base. I've logged it for the admin team."
-          : routedTo.length === 1
-            ? `I don't have a complete answer in the knowledge base. I'm connecting you with ${routedTo[0].sme_name}, who owns this area.`
-            : `This question spans multiple areas. I recommend consulting: ${routedTo.map((r: any) => r.sme_name || 'Admin').join(', ')}.`
-
-        responsePayload = {
-          answer,
-          grounded: false,
-          sources: [],
-          disclaimer: null,
-          session_id,
-          response_type: 'routing',
-          routed_to: routedTo,
-          timestamp: ts,
-          usage: totalUsage,
-        }
+      responsePayload = {
+        answer,
+        grounded: false,
+        sources: [],
+        disclaimer: null,
+        session_id,
+        response_type: 'routing',
+        routed_to: routedTo,
+        timestamp: ts,
+        usage: totalUsage,
       }
     }
 
-    // Persist a richer turn so follow-up questions can resolve "what about that?" style references
     await querySessionsApi.appendTurn(session_id, {
       question,
       answer: responsePayload.answer,

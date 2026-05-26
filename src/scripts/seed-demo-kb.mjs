@@ -32,6 +32,36 @@ function padEmbedding(embedding, dimensions = 1536) {
   return [...embedding, ...Array(dimensions - embedding.length).fill(0)]
 }
 
+function buildMetadata(entry) {
+  const text = `${entry.topic_tag} ${entry.question_framing} ${entry.synthesized_answer}`.toLowerCase()
+  const routeTriggers = [
+    'fee waiver',
+    'financial hardship',
+    'visa status',
+    'sevis',
+    'f-1',
+    'health',
+    'disability',
+    'specific case',
+  ].filter(term => text.includes(term))
+
+  return {
+    retrieval_metadata: {
+      question_variants: [entry.question_framing.toLowerCase()],
+      keywords: Array.from(new Set([
+        entry.topic_tag,
+        ...text.replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/).filter(token => token.length > 2).slice(0, 18),
+      ])),
+      entities: Array.from(new Set((`${entry.question_framing} ${entry.synthesized_answer}`.match(/\b[A-Z][A-Z0-9-]*(?:\s+[A-Z0-9][A-Z0-9-]*)*\b/g) || []).map(e => e.toLowerCase()))),
+      route_triggers: routeTriggers,
+    },
+    answer_policy: {
+      answer_mode: entry.exposable_to_users ? 'answer' : 'route',
+      sensitivity: entry.exposable_to_users && routeTriggers.length === 0 ? 'low' : 'high',
+    },
+  }
+}
+
 async function generateDemoEmbedding(text) {
   if (!hfKey) throw new Error('Missing HUGGINGFACE_API_KEY')
 
@@ -103,6 +133,7 @@ async function main() {
         topic_tag: [entry.topic_tag],
         question_framing: entry.question_framing,
         synthesized_answer: entry.synthesized_answer,
+        ...buildMetadata(entry),
         supporting_doc_ids: [],
         exposable_to_users: entry.exposable_to_users,
         raw_transcript_id: transcript.transcript_id,
